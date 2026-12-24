@@ -8641,8 +8641,8 @@ and libavformat to work. On the other hand, it is limited to ASS (Advanced
 Substation Alpha) subtitles files.
 
 This filter accepts @option{filename}/@option{f}, @option{original_size},
-@option{fontsdir}, and @option{alpha} from the @ref{subtitles} filter, plus the
-following options:
+@option{fontsdir}, @option{alpha}, @option{compositor}, and
+@option{color_glyphs} from the @ref{subtitles} filter, plus the following options:
 
 @table @option
 @item script
@@ -24353,6 +24353,17 @@ These fonts will be used in addition to whatever the font provider uses.
 
 @item alpha
 Process alpha channel, by default alpha channel is untouched.
+
+@item compositor
+Let libass blend all parts of the subtitles before drawing them onto the video.
+This is usually faster, more accurate if the chroma planes are subsampled, and
+needed for @option{color_glyphs}. It requires an experimental version of libass.
+Default value is 0.
+
+@item color_glyphs
+Use the colors of fonts, e.g. for emoji. Emoji can use another font than without
+this option. It has no effect if @option{compositor} is disabled. Default value
+is 1.
 
 @item charenc
 Set subtitles input character encoding. @code{subtitles} filter only. Only

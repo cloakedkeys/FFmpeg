@@ -29,6 +29,7 @@
 
 #include <ass/ass.h>
 
+#include "config.h"
 #include "config_components.h"
 #if CONFIG_SUBTITLES_FILTER
 # include "libavcodec/avcodec.h"
@@ -36,9 +37,12 @@
 # include "libavformat/avformat.h"
 #endif
 #include "libavutil/avstring.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
 
+#include "colorspace.h"
 #include "filters.h"
 #include "drawutils.h"
 #include "avfilter.h"
@@ -65,6 +69,12 @@ typedef struct AssContext {
     int shaping;
     FFDrawContext draw;
     int wrap_unicode;
+    int use_compositor;
+    int color_glyphs;
+#if HAVE_ASS_COMPOSITOR
+    ASS_Compositor *compositor;
+    FFDrawContext font_draw; ///< color conversion for inherent colors of fonts
+#endif
 } AssContext;
 
 #define OFFSET(x) offsetof(AssContext, x)
@@ -76,6 +86,8 @@ typedef struct AssContext {
     {"original_size",  "set the size of the original video (used to scale fonts)", OFFSET(original_w), AV_OPT_TYPE_IMAGE_SIZE, {.str = NULL},  0, 0, FLAGS }, \
     {"fontsdir",       "set the directory containing the fonts to read",           OFFSET(fontsdir),   AV_OPT_TYPE_STRING,     {.str = NULL},  0, 0, FLAGS }, \
     {"alpha",          "enable processing of alpha channel",                       OFFSET(alpha),      AV_OPT_TYPE_BOOL,       {.i64 = 0   },         0,        1, FLAGS }, \
+    {"compositor",     "let libass blend subtitles before drawing them",          OFFSET(use_compositor), AV_OPT_TYPE_BOOL,   {.i64 = 0   },         0,        1, FLAGS }, \
+    {"color_glyphs",   "use colors of fonts, requires compositor",                OFFSET(color_glyphs), AV_OPT_TYPE_BOOL,     {.i64 = 1   },         0,        1, FLAGS }, \
 
 #define SHAPING_OPTIONS \
     {"shaping", "set shaping engine", OFFSET(shaping), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, FLAGS, .unit = "shaping_mode"}, \
@@ -159,6 +171,17 @@ static av_cold int init(AVFilterContext *ctx)
         return AVERROR(EINVAL);
     }
 
+    if (ass->use_compositor) {
+#if HAVE_ASS_COMPOSITOR
+        ass->compositor = ass_compositor_new(ass->renderer, ASS_PIXFMT_RGBA16);
+        if (!ass->compositor)
+            return AVERROR(ENOMEM);
+#else
+        av_log(ctx, AV_LOG_ERROR, "This version of libass has no compositor.\n");
+        return AVERROR(ENOSYS);
+#endif
+    }
+
     return 0;
 }
 
@@ -168,6 +191,9 @@ static av_cold void uninit(AVFilterContext *ctx)
 
     if (ass->track)
         ass_free_track(ass->track);
+#if HAVE_ASS_COMPOSITOR
+    ass_compositor_free(ass->compositor);
+#endif
     if (ass->renderer)
         ass_renderer_done(ass->renderer);
     if (ass->library)
@@ -181,6 +207,32 @@ static int query_formats(const AVFilterContext *ctx,
     return ff_set_common_formats2(ctx, cfg_in, cfg_out,
                                   ff_draw_supported_pixel_formats(0));
 }
+
+#if HAVE_ASS_COMPOSITOR
+/* Convert colors to the format of the video, so that nothing except for blending
+ * has to be done for each pixel. This is possible as the conversion is affine. */
+static void convert_color(float rgb[3], ASS_ColorSource source, void *data)
+{
+    const AssContext *ass = data;
+    const FFDrawContext *draw = source == ASS_COLOR_SCRIPT ? &ass->draw : &ass->font_draw;
+    const int is_rgb = !!(draw->desc->flags & AV_PIX_FMT_FLAG_RGB);
+    double out[3], in[3] = { rgb[0], rgb[1], rgb[2] };
+
+    if (is_rgb)
+        memcpy(out, in, sizeof(out));
+    else
+        ff_matrix_mul_3x3_vec(out, in, draw->rgb2yuv);
+
+    for (int i = 0; i < 3; i++) {
+        const int chroma = !is_rgb && i > 0;
+        if (draw->range == AVCOL_RANGE_MPEG)
+            out[i] = (out[i] * (chroma ? 224. : 219.) + (chroma ? 128. : 16.)) / 255.;
+        else if (chroma)
+            out[i] += 0.5;
+        rgb[i] = out[i];
+    }
+}
+#endif
 
 static int config_input(AVFilterLink *inlink)
 {
@@ -196,6 +248,17 @@ static int config_input(AVFilterLink *inlink)
         av_log(ctx, AV_LOG_ERROR, "Failed to initialize FFDrawContext\n");
         return ret;
     }
+
+#if HAVE_ASS_COMPOSITOR
+    if (ass->compositor) {
+        ret = ff_draw_init2(&ass->font_draw, inlink->format, inlink->colorspace,
+                            inlink->color_range, inlink->alpha_mode, 0);
+        if (ret < 0)
+            return ret;
+        ass_compositor_set_color_func(ass->compositor, convert_color, ass);
+        ass_track_set_feature(ass->track, ASS_FEATURE_COLOR_GLYPHS, ass->color_glyphs);
+    }
+#endif
 
     ass_set_frame_size  (ass->renderer, inlink->w, inlink->h);
     if (ass->original_w && ass->original_h) {
@@ -232,6 +295,66 @@ static void overlay_ass_image(AssContext *ass, AVFrame *picref,
     }
 }
 
+#if HAVE_ASS_COMPOSITOR
+static void blend_region(const FFDrawContext *draw, AVFrame *frame, const ASS_Region *r)
+{
+    const AVPixFmtDescriptor *desc = draw->desc;
+    const int has_alpha = !!(desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+    const int nb_comp = desc->nb_components - (has_alpha && !(draw->flags & FF_DRAW_PROCESS_ALPHA));
+
+    for (int c = 0; c < nb_comp; c++) {
+        const AVComponentDescriptor *comp = &desc->comp[c];
+        const int src_comp = has_alpha && c == desc->nb_components - 1 ? 3 : c;
+        const int hsub = draw->hsub[comp->plane], vsub = draw->vsub[comp->plane];
+        const int shift = hsub + vsub;
+        const unsigned max = (1 << (comp->depth + comp->shift)) - 1;
+        const uint64_t round = 65535ULL << shift >> 1;
+        const int x_end = r->dst_x + r->w, y_end = r->dst_y + r->h;
+
+        for (int y = r->dst_y >> vsub; y << vsub < y_end; y++) {
+            uint8_t *dst = frame->data[comp->plane] + y * frame->linesize[comp->plane] + comp->offset;
+            const int y0 = FFMAX(y << vsub, r->dst_y), y1 = FFMIN((y + 1) << vsub, y_end);
+
+            for (int x = r->dst_x >> hsub; x << hsub < x_end; x++) {
+                const int x0 = FFMAX(x << hsub, r->dst_x), x1 = FFMIN((x + 1) << hsub, x_end);
+                uint8_t *out = dst + x * comp->step;
+                uint32_t val = 0, alpha = 0;
+
+                for (int sy = y0; sy < y1; sy++) {
+                    const uint16_t *src = (const uint16_t *)((const uint8_t *)r->bitmap +
+                        (ptrdiff_t)(sy - r->dst_y) * r->stride) + 4 * (x0 - r->dst_x);
+                    for (int sx = x0; sx < x1; sx++, src += 4) {
+                        val   += src[src_comp];
+                        alpha += src[3];
+                    }
+                }
+                if (!alpha)
+                    continue;
+
+                const uint32_t rest = (65535U << shift) - alpha;
+                if (comp->depth > 8)
+                    AV_WL16(out, ((uint64_t)AV_RL16(out) * rest + (uint64_t)val * max + round) / (65535U << shift));
+                else
+                    *out = ((uint64_t)*out * rest + (uint64_t)val * max + round) / (65535U << shift);
+            }
+        }
+    }
+}
+
+static int draw_compositor(AVFilterContext *ctx, AVFrame *picref, double time_ms)
+{
+    AssContext *ass = ctx->priv;
+    const ASS_Frame *frame = ass_compositor_render(ass->compositor, ass->track, time_ms, NULL);
+
+    if (!frame)
+        return AVERROR(ENOMEM);
+    for (const ASS_Region *r = frame->regions; r; r = r->next)
+        blend_region(&ass->draw, picref, r);
+    ass_frame_unref(frame);
+    return 0;
+}
+#endif
+
 static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
 {
     AVFilterContext *ctx = inlink->dst;
@@ -239,8 +362,20 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
     AssContext *ass = ctx->priv;
     int detect_change = 0;
     double time_ms = picref->pts * av_q2d(inlink->time_base) * 1000;
-    ASS_Image *image = ass_render_frame(ass->renderer, ass->track,
-                                        time_ms, &detect_change);
+    ASS_Image *image;
+
+#if HAVE_ASS_COMPOSITOR
+    if (ass->compositor) {
+        int ret = draw_compositor(ctx, picref, time_ms);
+        if (ret < 0) {
+            av_frame_free(&picref);
+            return ret;
+        }
+        return ff_filter_frame(outlink, picref);
+    }
+#endif
+
+    image = ass_render_frame(ass->renderer, ass->track, time_ms, &detect_change);
 
     if (detect_change)
         av_log(ctx, AV_LOG_DEBUG, "Change happened at time ms:%f\n", time_ms);

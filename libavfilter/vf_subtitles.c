@@ -211,7 +211,8 @@ static int query_formats(const AVFilterContext *ctx,
 #if HAVE_ASS_COMPOSITOR
 /* Convert colors to the format of the video, so that nothing except for blending
  * has to be done for each pixel. This is possible as the conversion is affine. */
-static void convert_color(float rgb[3], ASS_ColorSource source, void *data)
+static void convert_color(float rgb[3], ASS_ColorSource source,
+                          ASS_RegionRole role, void *data)
 {
     const AssContext *ass = data;
     const FFDrawContext *draw = source == ASS_COLOR_SCRIPT ? &ass->draw : &ass->font_draw;

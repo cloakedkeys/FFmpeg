@@ -296,6 +296,31 @@ static int has_matrix(const ASS_Track *track)
             (!is_hdr_script(track) && !is_generic_script(track)));
 }
 
+/* Bradford adaptation, as white is supposed to stay white. This is for matrices from
+ * ff_fill_rgb2xyz_table(), where white has x + y + z = 1 instead of Y = 1. */
+static void get_white_adaptation(double matrix[3][3], const AVWhitepointCoefficients *src,
+                                 const AVWhitepointCoefficients *dst)
+{
+    static const double bradford[3][3] = {
+        {  0.8951,  0.2664, -0.1614 },
+        { -0.7502,  1.7135,  0.0367 },
+        {  0.0389, -0.0685,  1.0296 },
+    };
+    const double sx = av_q2d(src->x), sy = av_q2d(src->y);
+    const double dx = av_q2d(dst->x), dy = av_q2d(dst->y);
+    const double src_xyz[3] = { sx, sy, 1 - sx - sy };
+    const double dst_xyz[3] = { dx, dy, 1 - dx - dy };
+    double src_cone[3], dst_cone[3], inverse[3][3], scaled[3][3];
+
+    ff_matrix_mul_3x3_vec(src_cone, src_xyz, bradford);
+    ff_matrix_mul_3x3_vec(dst_cone, dst_xyz, bradford);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            scaled[i][j] = bradford[i][j] * dst_cone[i] / src_cone[i];
+    ff_matrix_invert_3x3(bradford, inverse);
+    ff_matrix_mul_3x3(matrix, scaled, inverse);
+}
+
 static void set_color_map(ColorMap *map,
                           enum AVColorTransferCharacteristic src_trc,
                           enum AVColorPrimaries src_primaries,
@@ -310,6 +335,12 @@ static void set_color_map(ColorMap *map,
     ff_fill_rgb2xyz_table(&dst->prim, &dst->wp, rgb2xyz);
     ff_matrix_invert_3x3(rgb2xyz, xyz2rgb);
     ff_fill_rgb2xyz_table(&src->prim, &src->wp, rgb2xyz);
+    if (av_cmp_q(src->wp.x, dst->wp.x) || av_cmp_q(src->wp.y, dst->wp.y)) {
+        double adaptation[3][3], adapted[3][3];
+        get_white_adaptation(adaptation, &src->wp, &dst->wp);
+        ff_matrix_mul_3x3(adapted, rgb2xyz, adaptation);
+        memcpy(rgb2xyz, adapted, sizeof(rgb2xyz));
+    }
     ff_matrix_mul_3x3(map->matrix, rgb2xyz, xyz2rgb);
 
     /* HLG is relative too, but always for a display with 1000 cd/m^2. Then, 75 %

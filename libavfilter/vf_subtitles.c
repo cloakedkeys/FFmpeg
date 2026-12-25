@@ -256,6 +256,13 @@ static int is_hdr_script(const ASS_Track *track)
            track->TransferFunction == ASS_TRANSFER_HLG;
 }
 
+/* Whether the script wasn't made for a certain video. Otherwise, colors of scripts for
+ * SDR are supposed to match SDR video, whatever the script declares. */
+static int is_generic_script(const ASS_Track *track)
+{
+    return track->ColorMatch == ASS_COLOR_MATCH_GENERIC;
+}
+
 static enum AVColorTransferCharacteristic get_script_trc(const ASS_Track *track)
 {
     switch (track->TransferFunction) {
@@ -281,11 +288,37 @@ static enum AVColorPrimaries get_script_primaries(const ASS_Track *track)
 }
 
 /* Whether colors were made for VSFilter, which used this matrix without knowing the
- * one of the video. There is none of these for HDR, unless the script says so. */
+ * one of the video. None of the scripts with newer headers were, unless they say so. */
 static int has_matrix(const ASS_Track *track)
 {
     return track->YCbCrMatrix != YCBCR_NONE && track->YCbCrMatrix != YCBCR_UNKNOWN &&
-           (track->YCbCrMatrix != YCBCR_DEFAULT || !is_hdr_script(track));
+           (track->YCbCrMatrix != YCBCR_DEFAULT ||
+            (!is_hdr_script(track) && !is_generic_script(track)));
+}
+
+/* Bradford adaptation, as white is supposed to stay white. This is for matrices from
+ * ff_fill_rgb2xyz_table(), where white has x + y + z = 1 instead of Y = 1. */
+static void get_white_adaptation(double matrix[3][3], const AVWhitepointCoefficients *src,
+                                 const AVWhitepointCoefficients *dst)
+{
+    static const double bradford[3][3] = {
+        {  0.8951,  0.2664, -0.1614 },
+        { -0.7502,  1.7135,  0.0367 },
+        {  0.0389, -0.0685,  1.0296 },
+    };
+    const double sx = av_q2d(src->x), sy = av_q2d(src->y);
+    const double dx = av_q2d(dst->x), dy = av_q2d(dst->y);
+    const double src_xyz[3] = { sx, sy, 1 - sx - sy };
+    const double dst_xyz[3] = { dx, dy, 1 - dx - dy };
+    double src_cone[3], dst_cone[3], inverse[3][3], scaled[3][3];
+
+    ff_matrix_mul_3x3_vec(src_cone, src_xyz, bradford);
+    ff_matrix_mul_3x3_vec(dst_cone, dst_xyz, bradford);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            scaled[i][j] = bradford[i][j] * dst_cone[i] / src_cone[i];
+    ff_matrix_invert_3x3(bradford, inverse);
+    ff_matrix_mul_3x3(matrix, scaled, inverse);
 }
 
 static void set_color_map(ColorMap *map,
@@ -302,6 +335,12 @@ static void set_color_map(ColorMap *map,
     ff_fill_rgb2xyz_table(&dst->prim, &dst->wp, rgb2xyz);
     ff_matrix_invert_3x3(rgb2xyz, xyz2rgb);
     ff_fill_rgb2xyz_table(&src->prim, &src->wp, rgb2xyz);
+    if (av_cmp_q(src->wp.x, dst->wp.x) || av_cmp_q(src->wp.y, dst->wp.y)) {
+        double adaptation[3][3], adapted[3][3];
+        get_white_adaptation(adaptation, &src->wp, &dst->wp);
+        ff_matrix_mul_3x3(adapted, rgb2xyz, adaptation);
+        memcpy(rgb2xyz, adapted, sizeof(rgb2xyz));
+    }
     ff_matrix_mul_3x3(map->matrix, rgb2xyz, xyz2rgb);
 
     /* HLG is relative too, but always for a display with 1000 cd/m^2. Then, 75 %
@@ -393,7 +432,7 @@ static void convert_color(float rgb[3], ASS_ColorSource source,
     for (int i = 0; i < 3; i++)
         color[i] = rgb[i];
 
-    if (is_script && !hdr_script && !hdr_video)
+    if (is_script && !hdr_script && !hdr_video && !is_generic_script(ass->track))
         draw = &ass->draw;
     else if (is_script && hdr_video && has_matrix(ass->track))
         apply_matrix(ass, color);
@@ -412,6 +451,7 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     enum AVColorPrimaries primaries = frame->color_primaries;
     enum AVColorTransferCharacteristic trc = frame->color_trc;
     const int hdr_script = is_hdr_script(ass->track);
+    const int generic = is_generic_script(ass->track);
     double white = ass->track->ReferenceWhite;
     int compositing, ret;
 
@@ -422,7 +462,7 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     if (ass->colors_configured && trc == ass->trc && primaries == ass->primaries)
         return 0;
 
-    compositing = ass->use_compositor > 0 || is_hdr(trc) || hdr_script;
+    compositing = ass->use_compositor > 0 || is_hdr(trc) || hdr_script || generic;
     if (compositing) {
         ret = ff_draw_init2(&ass->video_draw, inlink->format, inlink->colorspace,
                             inlink->color_range, inlink->alpha_mode, 0);
@@ -458,6 +498,12 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
         /* After ass_track_color_to_sdr(). SDR curves are treated as the same, like for
          * other scripts. */
         set_color_map(&ass->script_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
+                      AVCOL_TRC_IEC61966_2_1, primaries, 1);
+    } else if (generic) {
+        const int linear = ass->track->TransferFunction == ASS_TRANSFER_LINEAR;
+        set_color_map(&ass->script_map, linear ? AVCOL_TRC_LINEAR : AVCOL_TRC_IEC61966_2_1,
+                      get_script_primaries(ass->track), AVCOL_TRC_IEC61966_2_1, primaries, 1);
+        set_color_map(&ass->sdr_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
                       AVCOL_TRC_IEC61966_2_1, primaries, 1);
     }
     ass_compositor_set_color_func(ass->compositor, convert_color, ass);

@@ -27,6 +27,8 @@
  * @see{http://www.matroska.org/technical/specs/subtitles/ssa.html}
  */
 
+#include <math.h>
+
 #include <ass/ass.h>
 
 #include "config.h"
@@ -37,6 +39,7 @@
 # include "libavformat/avformat.h"
 #endif
 #include "libavutil/avstring.h"
+#include "libavutil/csp.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
@@ -50,6 +53,14 @@
 #include "video.h"
 
 #define FF_ASS_FEATURE_WRAP_UNICODE     (LIBASS_VERSION >= 0x01600010)
+
+/* Conversion of a color through linear light */
+typedef struct ColorMap {
+    int enabled;
+    av_csp_eotf_function eotf, eotf_inv;
+    double src_white, dst_white;    ///< luminance of the largest value, if it isn't fixed
+    double matrix[3][3];
+} ColorMap;
 
 typedef struct AssContext {
     const AVClass *class;
@@ -71,9 +82,19 @@ typedef struct AssContext {
     int wrap_unicode;
     int use_compositor;
     int color_glyphs;
+    double reference_white;
+    int warned;
 #if HAVE_ASS_COMPOSITOR
     ASS_Compositor *compositor;
-    FFDrawContext font_draw; ///< color conversion for inherent colors of fonts
+    int compositing;         ///< whether the compositor is used for the current frame
+    FFDrawContext video_draw; ///< like draw, but never with the matrix of the script
+    double yuv2rgb[3][3];
+    /* Properties of the current frame, which can change at any time */
+    int colors_configured;
+    enum AVColorPrimaries primaries;
+    enum AVColorTransferCharacteristic trc;
+    ColorMap script_map;     ///< for the script, except for dialogue in scripts for HDR
+    ColorMap sdr_map;        ///< for everything else, which always is sRGB
 #endif
 } AssContext;
 
@@ -86,8 +107,9 @@ typedef struct AssContext {
     {"original_size",  "set the size of the original video (used to scale fonts)", OFFSET(original_w), AV_OPT_TYPE_IMAGE_SIZE, {.str = NULL},  0, 0, FLAGS }, \
     {"fontsdir",       "set the directory containing the fonts to read",           OFFSET(fontsdir),   AV_OPT_TYPE_STRING,     {.str = NULL},  0, 0, FLAGS }, \
     {"alpha",          "enable processing of alpha channel",                       OFFSET(alpha),      AV_OPT_TYPE_BOOL,       {.i64 = 0   },         0,        1, FLAGS }, \
-    {"compositor",     "let libass blend subtitles before drawing them",          OFFSET(use_compositor), AV_OPT_TYPE_BOOL,   {.i64 = 0   },         0,        1, FLAGS }, \
+    {"compositor",     "let libass blend subtitles before drawing them",          OFFSET(use_compositor), AV_OPT_TYPE_BOOL,   {.i64 = -1  },        -1,        1, FLAGS }, \
     {"color_glyphs",   "use colors of fonts, requires compositor",                OFFSET(color_glyphs), AV_OPT_TYPE_BOOL,     {.i64 = 1   },         0,        1, FLAGS }, \
+    {"reference_white", "set the luminance of SDR white for HDR in cd/m^2, 0 uses the one of the script", OFFSET(reference_white), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, 10000, FLAGS }, \
 
 #define SHAPING_OPTIONS \
     {"shaping", "set shaping engine", OFFSET(shaping), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, FLAGS, .unit = "shaping_mode"}, \
@@ -151,9 +173,23 @@ static void ass_log(int ass_level, const char *fmt, va_list args, void *ctx)
     av_log(ctx, level, "\n");
 }
 
+#if HAVE_ASS_COMPOSITOR
+static int create_compositor(AssContext *ass)
+{
+    ass->compositor = ass_compositor_new(ass->renderer, ASS_PIXFMT_RGBA16);
+    return ass->compositor ? 0 : AVERROR(ENOMEM);
+}
+#endif
+
 static av_cold int init(AVFilterContext *ctx)
 {
     AssContext *ass = ctx->priv;
+
+    /* The range of the option doesn't cover this */
+    if (isnan(ass->reference_white)) {
+        av_log(ctx, AV_LOG_ERROR, "reference_white has to be a number.\n");
+        return AVERROR(EINVAL);
+    }
 
     ass->library = ass_library_init();
     if (!ass->library) {
@@ -171,11 +207,11 @@ static av_cold int init(AVFilterContext *ctx)
         return AVERROR(EINVAL);
     }
 
-    if (ass->use_compositor) {
+    if (ass->use_compositor > 0) {
 #if HAVE_ASS_COMPOSITOR
-        ass->compositor = ass_compositor_new(ass->renderer, ASS_PIXFMT_RGBA16);
-        if (!ass->compositor)
-            return AVERROR(ENOMEM);
+        int ret = create_compositor(ass);
+        if (ret < 0)
+            return ret;
 #else
         av_log(ctx, AV_LOG_ERROR, "This version of libass has no compositor.\n");
         return AVERROR(ENOSYS);
@@ -208,33 +244,224 @@ static int query_formats(const AVFilterContext *ctx,
                                   ff_draw_supported_pixel_formats(0));
 }
 
+static int is_hdr(enum AVColorTransferCharacteristic trc)
+{
+    return trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67;
+}
+
 #if HAVE_ASS_COMPOSITOR
+static int is_hdr_script(const ASS_Track *track)
+{
+    return track->TransferFunction == ASS_TRANSFER_PQ ||
+           track->TransferFunction == ASS_TRANSFER_HLG;
+}
+
+static enum AVColorTransferCharacteristic get_script_trc(const ASS_Track *track)
+{
+    switch (track->TransferFunction) {
+    case ASS_TRANSFER_SDR:
+    case ASS_TRANSFER_BT1886:   return AVCOL_TRC_BT709;
+    case ASS_TRANSFER_PQ:       return AVCOL_TRC_SMPTE2084;
+    case ASS_TRANSFER_HLG:      return AVCOL_TRC_ARIB_STD_B67;
+    case ASS_TRANSFER_LINEAR:   return AVCOL_TRC_LINEAR;
+    default:                    return AVCOL_TRC_IEC61966_2_1;
+    }
+}
+
+static enum AVColorPrimaries get_script_primaries(const ASS_Track *track)
+{
+    switch (track->ColorPrimaries) {
+    case ASS_PRIMARIES_BT709:       return AVCOL_PRI_BT709;
+    case ASS_PRIMARIES_BT2020:      return AVCOL_PRI_BT2020;
+    case ASS_PRIMARIES_DISPLAY_P3:  return AVCOL_PRI_SMPTE432;
+    case ASS_PRIMARIES_BT601_525:   return AVCOL_PRI_SMPTE170M;
+    case ASS_PRIMARIES_BT601_625:   return AVCOL_PRI_BT470BG;
+    default:                        return is_hdr_script(track) ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    }
+}
+
+/* Whether colors were made for VSFilter, which used this matrix without knowing the
+ * one of the video. There is none of these for HDR, unless the script says so. */
+static int has_matrix(const ASS_Track *track)
+{
+    return track->YCbCrMatrix != YCBCR_NONE && track->YCbCrMatrix != YCBCR_UNKNOWN &&
+           (track->YCbCrMatrix != YCBCR_DEFAULT || !is_hdr_script(track));
+}
+
+static void set_color_map(ColorMap *map,
+                          enum AVColorTransferCharacteristic src_trc,
+                          enum AVColorPrimaries src_primaries,
+                          enum AVColorTransferCharacteristic dst_trc,
+                          enum AVColorPrimaries dst_primaries,
+                          double white)
+{
+    const AVColorPrimariesDesc *src = av_csp_primaries_desc_from_id(src_primaries);
+    const AVColorPrimariesDesc *dst = av_csp_primaries_desc_from_id(dst_primaries);
+    double rgb2xyz[3][3], xyz2rgb[3][3];
+
+    ff_fill_rgb2xyz_table(&dst->prim, &dst->wp, rgb2xyz);
+    ff_matrix_invert_3x3(rgb2xyz, xyz2rgb);
+    ff_fill_rgb2xyz_table(&src->prim, &src->wp, rgb2xyz);
+    ff_matrix_mul_3x3(map->matrix, rgb2xyz, xyz2rgb);
+
+    /* HLG is relative too, but always for a display with 1000 cd/m^2. Then, 75 %
+     * are 203 cd/m^2. */
+    map->eotf      = av_csp_itu_eotf(src_trc);
+    map->eotf_inv  = av_csp_itu_eotf_inv(dst_trc);
+    map->src_white = src_trc == AVCOL_TRC_ARIB_STD_B67 ? 1000 : white;
+    map->dst_white = dst_trc == AVCOL_TRC_ARIB_STD_B67 ? 1000 : white;
+    map->enabled   = src_trc != dst_trc || src_primaries != dst_primaries;
+}
+
+static void map_color(const ColorMap *map, double rgb[3])
+{
+    double linear[3];
+
+    if (!map->enabled)
+        return;
+    map->eotf(map->src_white, 0, rgb);
+    ff_matrix_mul_3x3_vec(linear, rgb, map->matrix);
+    for (int i = 0; i < 3; i++)
+        rgb[i] = FFMAX(linear[i], 0);
+    map->eotf_inv(map->dst_white, 0, rgb);
+    for (int i = 0; i < 3; i++)
+        rgb[i] = av_clipd(rgb[i], 0, 1);
+}
+
+/* Scale and offset of limited range, or of chroma, for values from 0 to 1 */
+static void get_range(const FFDrawContext *draw, int component, double *scale, double *offset)
+{
+    const int is_rgb = !!(draw->desc->flags & AV_PIX_FMT_FLAG_RGB);
+    const int chroma = !is_rgb && component > 0;
+    const int depth  = draw->desc->comp[0].depth;
+    /* One step of the 8-bit values limited range is defined with */
+    const double step = (double)(1 << (depth - 8)) / ((1 << depth) - 1);
+
+    *scale  = draw->range != AVCOL_RANGE_MPEG ? 1 : (chroma ? 224 : 219) * step;
+    *offset = chroma ? 128 * step : draw->range == AVCOL_RANGE_MPEG ? 16 * step : 0;
+}
+
+/* Convert to the format of the video */
+static void encode_color(const FFDrawContext *draw, double color[3])
+{
+    double scale, offset;
+
+    if (!(draw->desc->flags & AV_PIX_FMT_FLAG_RGB)) {
+        const double rgb[3] = { color[0], color[1], color[2] };
+        ff_matrix_mul_3x3_vec(color, rgb, draw->rgb2yuv);
+    }
+    for (int i = 0; i < 3; i++) {
+        get_range(draw, i, &scale, &offset);
+        color[i] = color[i] * scale + offset;
+    }
+}
+
+/* Get the RGB values which are displayed if colors are converted with the matrix of the
+ * script, but the video uses another one. */
+static void apply_matrix(const AssContext *ass, double rgb[3])
+{
+    double yuv[3], scale, offset;
+
+    if (ass->draw.desc->flags & AV_PIX_FMT_FLAG_RGB)
+        return;
+    memcpy(yuv, rgb, sizeof(yuv));
+    encode_color(&ass->draw, yuv);
+    for (int i = 0; i < 3; i++) {
+        get_range(&ass->video_draw, i, &scale, &offset);
+        yuv[i] = (yuv[i] - offset) / scale;
+    }
+    ff_matrix_mul_3x3_vec(rgb, yuv, ass->yuv2rgb);
+    for (int i = 0; i < 3; i++)
+        rgb[i] = av_clipd(rgb[i], 0, 1);
+}
+
 /* Convert colors to the format of the video, so that nothing except for blending
- * has to be done for each pixel. This is possible as the conversion is affine. */
+ * has to be done for each pixel. This is possible as the last step is affine. */
 static void convert_color(float rgb[3], ASS_ColorSource source,
                           ASS_RegionRole role, void *data)
 {
     const AssContext *ass = data;
-    const FFDrawContext *draw = source == ASS_COLOR_SCRIPT ? &ass->draw : &ass->font_draw;
-    const int is_rgb = !!(draw->desc->flags & AV_PIX_FMT_FLAG_RGB);
-    const int depth = draw->desc->comp[0].depth;
-    /* One step of the 8-bit values limited range is defined with */
-    const double step = (double)(1 << (depth - 8)) / ((1 << depth) - 1);
-    double out[3], in[3] = { rgb[0], rgb[1], rgb[2] };
+    const int hdr_script = is_hdr_script(ass->track);
+    const int hdr_video  = is_hdr(ass->trc);
+    const int is_script  = source == ASS_COLOR_SCRIPT &&
+                           (!hdr_script || role == ASS_ROLE_TYPESETTING);
+    const FFDrawContext *draw = &ass->video_draw;
+    double color[3];
 
-    if (is_rgb)
-        memcpy(out, in, sizeof(out));
-    else
-        ff_matrix_mul_3x3_vec(out, in, draw->rgb2yuv);
+    if (is_script && hdr_script && !hdr_video)
+        ass_track_color_to_sdr(ass->track, rgb);
+    for (int i = 0; i < 3; i++)
+        color[i] = rgb[i];
 
-    for (int i = 0; i < 3; i++) {
-        const int chroma = !is_rgb && i > 0;
-        if (draw->range == AVCOL_RANGE_MPEG)
-            out[i] = (out[i] * (chroma ? 224. : 219.) + (chroma ? 128. : 16.)) * step;
-        else if (chroma)
-            out[i] += 128. * step;
-        rgb[i] = out[i];
+    if (is_script && !hdr_script && !hdr_video)
+        draw = &ass->draw;
+    else if (is_script && hdr_video && has_matrix(ass->track))
+        apply_matrix(ass, color);
+    map_color(is_script ? &ass->script_map : &ass->sdr_map, color);
+    encode_color(draw, color);
+
+    for (int i = 0; i < 3; i++)
+        rgb[i] = color[i];
+}
+
+/* Read the color properties of a frame, and decide whether to use the compositor */
+static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
+{
+    AssContext *ass = ctx->priv;
+    const AVFilterLink *inlink = ctx->inputs[0];
+    enum AVColorPrimaries primaries = frame->color_primaries;
+    enum AVColorTransferCharacteristic trc = frame->color_trc;
+    const int hdr_script = is_hdr_script(ass->track);
+    double white = ass->track->ReferenceWhite;
+    int compositing, ret;
+
+    if (!av_csp_itu_eotf(trc) || !av_csp_itu_eotf_inv(trc))
+        trc = AVCOL_TRC_BT709;
+    if (!av_csp_primaries_desc_from_id(primaries))
+        primaries = is_hdr(trc) ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    if (ass->colors_configured && trc == ass->trc && primaries == ass->primaries)
+        return 0;
+
+    compositing = ass->use_compositor > 0 || is_hdr(trc) || hdr_script;
+    if (compositing) {
+        ret = ff_draw_init2(&ass->video_draw, inlink->format, inlink->colorspace,
+                            inlink->color_range, inlink->alpha_mode, 0);
+        if (ret < 0) {
+            av_log(ctx, ass->use_compositor > 0 ? AV_LOG_ERROR : AV_LOG_WARNING,
+                   "Colors can't be converted to the color space of the video.\n");
+            if (ass->use_compositor > 0)
+                return ret;
+            compositing = 0;
+        } else if (!(ass->video_draw.desc->flags & AV_PIX_FMT_FLAG_RGB)) {
+            ff_matrix_invert_3x3(ass->video_draw.rgb2yuv, ass->yuv2rgb);
+        }
     }
+    if (compositing && !ass->compositor && (ret = create_compositor(ass)) < 0)
+        return ret;
+    ass_track_set_feature(ass->track, ASS_FEATURE_COLOR_GLYPHS, compositing && ass->color_glyphs);
+
+    ass->primaries         = primaries;
+    ass->trc               = trc;
+    ass->compositing       = compositing;
+    ass->colors_configured = 1;
+    if (!compositing)
+        return 0;
+
+    white = white ? av_clipd(white, 1, 10000) : 203;
+    ass->script_map.enabled = ass->sdr_map.enabled = 0;
+    if (is_hdr(trc)) {
+        set_color_map(&ass->script_map, get_script_trc(ass->track),
+                      get_script_primaries(ass->track), trc, primaries, white);
+        set_color_map(&ass->sdr_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
+                      trc, primaries, white);
+    } else if (hdr_script) {
+        /* After ass_track_color_to_sdr(). SDR curves are treated as the same, like for
+         * other scripts. */
+        set_color_map(&ass->script_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
+                      AVCOL_TRC_IEC61966_2_1, primaries, 1);
+    }
+    ass_compositor_set_color_func(ass->compositor, convert_color, ass);
+    return 0;
 }
 #endif
 
@@ -254,14 +481,10 @@ static int config_input(AVFilterLink *inlink)
     }
 
 #if HAVE_ASS_COMPOSITOR
-    if (ass->compositor) {
-        ret = ff_draw_init2(&ass->font_draw, inlink->format, inlink->colorspace,
-                            inlink->color_range, inlink->alpha_mode, 0);
-        if (ret < 0)
-            return ret;
-        ass_compositor_set_color_func(ass->compositor, convert_color, ass);
-        ass_track_set_feature(ass->track, ASS_FEATURE_COLOR_GLYPHS, ass->color_glyphs);
-    }
+    /* This can also be a new track */
+    ass->colors_configured = 0;
+    if (ass->reference_white)
+        ass->track->ReferenceWhite = ass->reference_white;
 #endif
 
     ass_set_frame_size  (ass->renderer, inlink->w, inlink->h);
@@ -360,6 +583,28 @@ static int draw_compositor(AVFilterContext *ctx, AVFrame *picref, double time_ms
 }
 #endif
 
+/* Warn about frames for which colors are going to be wrong */
+static void check_frame(AVFilterContext *ctx, const AVFrame *frame)
+{
+    AssContext *ass = ctx->priv;
+
+    if (ass->warned)
+        return;
+    if (frame->color_trc == AVCOL_TRC_UNSPECIFIED &&
+        av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA)) {
+        av_log(ctx, AV_LOG_WARNING, "This Dolby Vision video has to be converted before drawing "
+               "subtitles, for example with the filter libplacebo.\n");
+        ass->warned = 1;
+    }
+#if !HAVE_ASS_COMPOSITOR
+    if (ass->use_compositor && is_hdr(frame->color_trc)) {
+        av_log(ctx, AV_LOG_WARNING, "This version of libass has no compositor, so colors and "
+               "brightness of subtitles are wrong in HDR video.\n");
+        ass->warned = 1;
+    }
+#endif
+}
+
 static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
 {
     AVFilterContext *ctx = inlink->dst;
@@ -369,14 +614,19 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
     double time_ms = picref->pts * av_q2d(inlink->time_base) * 1000;
     ASS_Image *image;
 
+    check_frame(ctx, picref);
+
 #if HAVE_ASS_COMPOSITOR
-    if (ass->compositor) {
-        int ret = draw_compositor(ctx, picref, time_ms);
+    if (ass->use_compositor) {
+        int ret = update_colors(ctx, picref);
+        if (ret >= 0 && ass->compositing)
+            ret = draw_compositor(ctx, picref, time_ms);
         if (ret < 0) {
             av_frame_free(&picref);
             return ret;
         }
-        return ff_filter_frame(outlink, picref);
+        if (ass->compositing)
+            return ff_filter_frame(outlink, picref);
     }
 #endif
 

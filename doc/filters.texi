@@ -24358,7 +24358,25 @@ Process alpha channel, by default alpha channel is untouched.
 Let libass blend all parts of the subtitles before drawing them onto the video.
 This is usually faster, more accurate if the chroma planes are subsampled, and
 needed for @option{color_glyphs}. It requires an experimental version of libass.
-Default value is 0.
+
+Colors are only converted for HDR if this is enabled. This includes HDR video (PQ or
+HLG) with any subtitles, and scripts for HDR with any video. Signs in scripts for
+HDR then match HDR video exactly, and are converted to SDR for SDR video. All other
+subtitles are converted from SDR to HDR video, see @option{reference_white}.
+
+Default value is @code{auto}, which enables it for HDR only.
+
+Dolby Vision video which isn't compatible with HDR10 or HLG (profile 5) has to be
+converted before this filter, for example with @ref{libplacebo}.
+
+@item reference_white
+Set the luminance of white for SDR subtitles on HDR video, in cd/m^2. The default
+value 0 uses the header @code{Reference White} of the script, or 203 if it doesn't have
+one. The largest value is 10000. If a script for HDR is converted to SDR, this is
+the luminance which becomes white.
+
+HLG depends on the display. The luminance is right for displays with 1000 cd/m^2, and
+changes with others in the same way as the video.
 
 @item color_glyphs
 Use the colors of fonts, e.g. for emoji. Emoji can use another font than without

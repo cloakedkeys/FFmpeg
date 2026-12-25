@@ -256,6 +256,13 @@ static int is_hdr_script(const ASS_Track *track)
            track->TransferFunction == ASS_TRANSFER_HLG;
 }
 
+/* Whether the script wasn't made for a certain video. Otherwise, colors of scripts for
+ * SDR are supposed to match SDR video, whatever the script declares. */
+static int is_generic_script(const ASS_Track *track)
+{
+    return track->ColorMatch == ASS_COLOR_MATCH_GENERIC;
+}
+
 static enum AVColorTransferCharacteristic get_script_trc(const ASS_Track *track)
 {
     switch (track->TransferFunction) {
@@ -281,11 +288,12 @@ static enum AVColorPrimaries get_script_primaries(const ASS_Track *track)
 }
 
 /* Whether colors were made for VSFilter, which used this matrix without knowing the
- * one of the video. There is none of these for HDR, unless the script says so. */
+ * one of the video. None of the scripts with newer headers were, unless they say so. */
 static int has_matrix(const ASS_Track *track)
 {
     return track->YCbCrMatrix != YCBCR_NONE && track->YCbCrMatrix != YCBCR_UNKNOWN &&
-           (track->YCbCrMatrix != YCBCR_DEFAULT || !is_hdr_script(track));
+           (track->YCbCrMatrix != YCBCR_DEFAULT ||
+            (!is_hdr_script(track) && !is_generic_script(track)));
 }
 
 static void set_color_map(ColorMap *map,
@@ -393,7 +401,7 @@ static void convert_color(float rgb[3], ASS_ColorSource source,
     for (int i = 0; i < 3; i++)
         color[i] = rgb[i];
 
-    if (is_script && !hdr_script && !hdr_video)
+    if (is_script && !hdr_script && !hdr_video && !is_generic_script(ass->track))
         draw = &ass->draw;
     else if (is_script && hdr_video && has_matrix(ass->track))
         apply_matrix(ass, color);
@@ -412,6 +420,7 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     enum AVColorPrimaries primaries = frame->color_primaries;
     enum AVColorTransferCharacteristic trc = frame->color_trc;
     const int hdr_script = is_hdr_script(ass->track);
+    const int generic = is_generic_script(ass->track);
     double white = ass->track->ReferenceWhite;
     int compositing, ret;
 
@@ -422,7 +431,7 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     if (ass->colors_configured && trc == ass->trc && primaries == ass->primaries)
         return 0;
 
-    compositing = ass->use_compositor > 0 || is_hdr(trc) || hdr_script;
+    compositing = ass->use_compositor > 0 || is_hdr(trc) || hdr_script || generic;
     if (compositing) {
         ret = ff_draw_init2(&ass->video_draw, inlink->format, inlink->colorspace,
                             inlink->color_range, inlink->alpha_mode, 0);
@@ -458,6 +467,12 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
         /* After ass_track_color_to_sdr(). SDR curves are treated as the same, like for
          * other scripts. */
         set_color_map(&ass->script_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
+                      AVCOL_TRC_IEC61966_2_1, primaries, 1);
+    } else if (generic) {
+        const int linear = ass->track->TransferFunction == ASS_TRANSFER_LINEAR;
+        set_color_map(&ass->script_map, linear ? AVCOL_TRC_LINEAR : AVCOL_TRC_IEC61966_2_1,
+                      get_script_primaries(ass->track), AVCOL_TRC_IEC61966_2_1, primaries, 1);
+        set_color_map(&ass->sdr_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
                       AVCOL_TRC_IEC61966_2_1, primaries, 1);
     }
     ass_compositor_set_color_func(ass->compositor, convert_color, ass);

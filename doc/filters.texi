@@ -24364,7 +24364,12 @@ HLG) with any subtitles, and scripts for HDR with any video. Signs in scripts fo
 HDR then match HDR video exactly, and are converted to SDR for SDR video. All other
 subtitles are converted from SDR to HDR video, see @option{reference_white}.
 
-Default value is @code{auto}, which enables it for HDR only.
+Scripts for SDR are only converted to the color primaries of SDR video if they have
+the header @code{Color Match: Generic}. Otherwise, their colors are supposed to match
+the video already. This also requires that this option is enabled.
+
+Default value is @code{auto}, which enables it for HDR and @code{Color Match: Generic}
+only.
 
 Dolby Vision video which isn't compatible with HDR10 or HLG (profile 5) has to be
 converted before this filter, for example with @ref{libplacebo}.

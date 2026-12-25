@@ -66,18 +66,25 @@ int main(void)
                pass ? "rectangle" : "mask", pixel[0], pixel[1], pixel[2], pixel[3]);
     }
 
-    static const enum AVPixelFormat limited[] = {
+    static const enum AVPixelFormat formats[] = {
         AV_PIX_FMT_YUVA444P, AV_PIX_FMT_YUVA444P10LE, AV_PIX_FMT_YUVA444P12LE, AV_PIX_FMT_YUVA444P16LE,
     };
-    for (i = 0; i < FF_ARRAY_ELEMS(limited); i++) {
-        int comp[4];
+    static const struct { const char *name; enum AVColorRange range; uint8_t rgba[4]; } colors[] = {
+        { "limited range white", AVCOL_RANGE_MPEG, { 255, 255, 255, 255 } },
+        { "full range grey",     AVCOL_RANGE_JPEG, { 199, 199, 199, 255 } },
+        { "full range blue",     AVCOL_RANGE_JPEG, {   0,   0, 255, 255 } },
+    };
+    for (int n = 0; n < FF_ARRAY_ELEMS(colors); n++) {
+        for (i = 0; i < FF_ARRAY_ELEMS(formats); i++) {
+            int comp[4];
 
-        ff_draw_init2(&draw, limited[i], AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, AVALPHA_MODE_UNSPECIFIED, 0);
-        ff_draw_color(&draw, &color, (uint8_t[]) { 255, 255, 255, 255 });
-        for (int j = 0; j < 4; j++)
-            comp[j] = i ? color.comp[j].u16[0] : color.comp[j].u8[0];
-        printf("limited range white in %s: %d %d %d %d\n",
-               av_get_pix_fmt_name(limited[i]), comp[0], comp[1], comp[2], comp[3]);
+            ff_draw_init2(&draw, formats[i], AVCOL_SPC_BT709, colors[n].range, AVALPHA_MODE_UNSPECIFIED, 0);
+            ff_draw_color(&draw, &color, colors[n].rgba);
+            for (int j = 0; j < 4; j++)
+                comp[j] = i ? color.comp[j].u16[0] : color.comp[j].u8[0];
+            printf("%s in %s: %d %d %d %d\n", colors[n].name, av_get_pix_fmt_name(formats[i]),
+                   comp[0], comp[1], comp[2], comp[3]);
+        }
     }
     return 0;
 }

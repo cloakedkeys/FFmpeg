@@ -270,3 +270,15 @@ Testing xyzp12le...        no: unsupported
 Testing xyzp12be...        no: unsupported
 half transparent red over transparent rgba by mask: 128 0 0 128
 half transparent red over transparent rgba by rectangle: 128 0 0 128
+limited range white in yuva444p: 235 128 128 255
+limited range white in yuva444p10le: 940 512 512 1023
+limited range white in yuva444p12le: 3760 2048 2048 4095
+limited range white in yuva444p16le: 60160 32768 32768 65535
+full range grey in yuva444p: 199 128 128 255
+full range grey in yuva444p10le: 798 512 512 1023
+full range grey in yuva444p12le: 3196 2048 2048 4095
+full range grey in yuva444p16le: 51143 32768 32768 65535
+full range blue in yuva444p: 18 255 116 255
+full range blue in yuva444p10le: 74 1023 465 1023
+full range blue in yuva444p12le: 296 4095 1860 4095
+full range blue in yuva444p16le: 4732 65535 29763 65535

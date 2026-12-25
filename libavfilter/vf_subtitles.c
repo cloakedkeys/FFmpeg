@@ -217,6 +217,9 @@ static void convert_color(float rgb[3], ASS_ColorSource source,
     const AssContext *ass = data;
     const FFDrawContext *draw = source == ASS_COLOR_SCRIPT ? &ass->draw : &ass->font_draw;
     const int is_rgb = !!(draw->desc->flags & AV_PIX_FMT_FLAG_RGB);
+    const int depth = draw->desc->comp[0].depth;
+    /* One step of the 8-bit values limited range is defined with */
+    const double step = (double)(1 << (depth - 8)) / ((1 << depth) - 1);
     double out[3], in[3] = { rgb[0], rgb[1], rgb[2] };
 
     if (is_rgb)
@@ -227,9 +230,9 @@ static void convert_color(float rgb[3], ASS_ColorSource source,
     for (int i = 0; i < 3; i++) {
         const int chroma = !is_rgb && i > 0;
         if (draw->range == AVCOL_RANGE_MPEG)
-            out[i] = (out[i] * (chroma ? 224. : 219.) + (chroma ? 128. : 16.)) / 255.;
+            out[i] = (out[i] * (chroma ? 224. : 219.) + (chroma ? 128. : 16.)) * step;
         else if (chroma)
-            out[i] += 0.5;
+            out[i] += 128. * step;
         rgb[i] = out[i];
     }
 }
@@ -308,7 +311,7 @@ static void blend_region(const FFDrawContext *draw, AVFrame *frame, const ASS_Re
         const int src_comp = has_alpha && c == desc->nb_components - 1 ? 3 : c;
         const int hsub = draw->hsub[comp->plane], vsub = draw->vsub[comp->plane];
         const int shift = hsub + vsub;
-        const unsigned max = (1 << (comp->depth + comp->shift)) - 1;
+        const unsigned max = (1 << comp->depth) - 1;
         const uint64_t round = 65535ULL << shift >> 1;
         const int x_end = r->dst_x + r->w, y_end = r->dst_y + r->h;
 
@@ -334,7 +337,8 @@ static void blend_region(const FFDrawContext *draw, AVFrame *frame, const ASS_Re
 
                 const uint32_t rest = (65535U << shift) - alpha;
                 if (comp->depth > 8)
-                    AV_WL16(out, ((uint64_t)AV_RL16(out) * rest + (uint64_t)val * max + round) / (65535U << shift));
+                    AV_WL16(out, ((uint64_t)(AV_RL16(out) >> comp->shift) * rest +
+                                  (uint64_t)val * max + round) / (65535U << shift) << comp->shift);
                 else
                     *out = ((uint64_t)*out * rest + (uint64_t)val * max + round) / (65535U << shift);
             }

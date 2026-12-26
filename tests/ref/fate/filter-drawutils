@@ -282,3 +282,23 @@ full range blue in yuva444p: 18 255 116 255
 full range blue in yuva444p10le: 74 1023 465 1023
 full range blue in yuva444p12le: 296 4095 1860 4095
 full range blue in yuva444p16le: 4732 65535 29763 65535
+white over red with opacity 1 in yuv444p: rectangle 63 102 240 color 63 102 240 mask 63 102 240
+white over red with opacity 128 in yuv444p: rectangle 149 115 184 color 149 115 184 mask 149 115 184
+white over red with opacity 254 in yuv444p: rectangle 235 128 128 color 235 128 128 mask 235 128 128
+white over red with opacity 255 in yuv444p: rectangle 235 128 128 color 235 128 128 mask 235 128 128
+white over red with opacity 1 in yuv444p10le: rectangle 252 409 958 color 253 409 958 mask 253 409 958
+white over red with opacity 128 in yuv444p10le: rectangle 596 460 735 color 596 461 735 mask 596 461 735
+white over red with opacity 254 in yuv444p10le: rectangle 937 511 513 color 937 512 514 mask 937 512 514
+white over red with opacity 255 in yuv444p10le: rectangle 940 512 512 color 940 512 512 mask 940 512 512
+white over red with opacity 1 in p410le: rectangle 16128 26176 61312 color 16192 26176 61312 mask 16192 26176 61312
+white over red with opacity 128 in p410le: rectangle 38144 29440 47040 color 38144 29504 47040 mask 38144 29504 47040
+white over red with opacity 254 in p410le: rectangle 59968 32704 32832 color 59968 32768 32896 mask 59968 32768 32896
+white over red with opacity 255 in p410le: rectangle 60160 32768 32768 color 60160 32768 32768 mask 60160 32768 32768
+white over red with opacity 1 in yuv444p16le: rectangle 16189 26224 61327 color 16188 26224 61328 mask 16188 26224 61328
+white over red with opacity 128 in yuv444p16le: rectangle 38175 29496 47048 color 38174 29496 47048 mask 38174 29496 47048
+white over red with opacity 254 in yuv444p16le: rectangle 59987 32742 32880 color 59987 32742 32880 mask 59987 32742 32880
+white over red with opacity 255 in yuv444p16le: rectangle 60160 32768 32768 color 60160 32768 32768 mask 60160 32768 32768
+white over red with opacity 1 in yuv420p16le: rectangle 16189 26204 61412 color 16188 26204 61412 mask 16188 26204 61412
+white over red with opacity 128 in yuv420p16le: rectangle 38175 27022 57842 color 38174 27022 57842 mask 38174 27022 57842
+white over red with opacity 254 in yuv420p16le: rectangle 59987 27834 54300 color 59987 27834 54300 mask 59987 27834 54300
+white over red with opacity 255 in yuv420p16le: rectangle 60160 27840 54272 color 60160 27841 54272 mask 60160 27841 54272

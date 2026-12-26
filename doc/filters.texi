@@ -24368,8 +24368,7 @@ Scripts for SDR are only converted to the color primaries of SDR video if they h
 the header @code{Color Match: Generic}. Otherwise, their colors are supposed to match
 the video already. This also requires that this option is enabled.
 
-Default value is @code{auto}, which enables it for HDR and @code{Color Match: Generic}
-only.
+Default value is @code{auto}, which enables it if libass supports it.
 
 Dolby Vision video which isn't compatible with HDR10 or HLG (profile 5) has to be
 converted before this filter, for example with @ref{libplacebo}.
@@ -24385,8 +24384,8 @@ changes with others in the same way as the video.
 
 @item color_glyphs
 Use the colors of fonts, e.g. for emoji. Emoji can use another font than without
-this option. It has no effect if @option{compositor} is disabled. Default value
-is 1.
+this option. Many large or changing emoji take much longer to draw than without
+colors. It has no effect if @option{compositor} is disabled. Default value is 1.
 
 @item charenc
 Set subtitles input character encoding. @code{subtitles} filter only. Only

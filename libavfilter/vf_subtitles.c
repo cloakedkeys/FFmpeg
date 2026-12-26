@@ -453,7 +453,7 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     const int hdr_script = is_hdr_script(ass->track);
     const int generic = is_generic_script(ass->track);
     double white = ass->track->ReferenceWhite;
-    int compositing, ret;
+    int compositing = 1, ret;
 
     if (!av_csp_itu_eotf(trc) || !av_csp_itu_eotf_inv(trc))
         trc = AVCOL_TRC_BT709;
@@ -462,19 +462,18 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     if (ass->colors_configured && trc == ass->trc && primaries == ass->primaries)
         return 0;
 
-    compositing = ass->use_compositor > 0 || is_hdr(trc) || hdr_script || generic;
-    if (compositing) {
-        ret = ff_draw_init2(&ass->video_draw, inlink->format, inlink->colorspace,
-                            inlink->color_range, inlink->alpha_mode, 0);
-        if (ret < 0) {
-            av_log(ctx, ass->use_compositor > 0 ? AV_LOG_ERROR : AV_LOG_WARNING,
-                   "Colors can't be converted to the color space of the video.\n");
-            if (ass->use_compositor > 0)
-                return ret;
-            compositing = 0;
-        } else if (!(ass->video_draw.desc->flags & AV_PIX_FMT_FLAG_RGB)) {
-            ff_matrix_invert_3x3(ass->video_draw.rgb2yuv, ass->yuv2rgb);
-        }
+    ret = ff_draw_init2(&ass->video_draw, inlink->format, inlink->colorspace,
+                        inlink->color_range, inlink->alpha_mode, 0);
+    if (ret < 0) {
+        /* For other scripts, only colors of fonts are missing */
+        const int level = ass->use_compositor > 0 ? AV_LOG_ERROR :
+                          is_hdr(trc) || hdr_script || generic ? AV_LOG_WARNING : AV_LOG_VERBOSE;
+        av_log(ctx, level, "Colors can't be converted to the color space of the video.\n");
+        if (ass->use_compositor > 0)
+            return ret;
+        compositing = 0;
+    } else if (!(ass->video_draw.desc->flags & AV_PIX_FMT_FLAG_RGB)) {
+        ff_matrix_invert_3x3(ass->video_draw.rgb2yuv, ass->yuv2rgb);
     }
     if (compositing && !ass->compositor && (ret = create_compositor(ass)) < 0)
         return ret;
@@ -648,10 +647,11 @@ static void blend_region(const FFDrawContext *draw, AVFrame *frame, const ASS_Re
             blend_component(draw, frame, r, c, FFMAX(y, r->dst_y), FFMIN(y + 16, y_end));
 }
 
-static int draw_compositor(AVFilterContext *ctx, AVFrame *picref, double time_ms)
+static int draw_compositor(AVFilterContext *ctx, AVFrame *picref, double time_ms,
+                           int *detect_change)
 {
     AssContext *ass = ctx->priv;
-    const ASS_Frame *frame = ass_compositor_render(ass->compositor, ass->track, time_ms, NULL);
+    const ASS_Frame *frame = ass_compositor_render(ass->compositor, ass->track, time_ms, detect_change);
 
     if (!frame)
         return AVERROR(ENOMEM);
@@ -689,9 +689,8 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
     AVFilterContext *ctx = inlink->dst;
     AVFilterLink *outlink = ctx->outputs[0];
     AssContext *ass = ctx->priv;
-    int detect_change = 0;
+    int detect_change = 0, drawn = 0;
     double time_ms = picref->pts * av_q2d(inlink->time_base) * 1000;
-    ASS_Image *image;
 
     check_frame(ctx, picref);
 
@@ -699,22 +698,22 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
     if (ass->use_compositor) {
         int ret = update_colors(ctx, picref);
         if (ret >= 0 && ass->compositing)
-            ret = draw_compositor(ctx, picref, time_ms);
+            ret = draw_compositor(ctx, picref, time_ms, &detect_change);
         if (ret < 0) {
             av_frame_free(&picref);
             return ret;
         }
-        if (ass->compositing)
-            return ff_filter_frame(outlink, picref);
+        drawn = ass->compositing;
     }
 #endif
 
-    image = ass_render_frame(ass->renderer, ass->track, time_ms, &detect_change);
+    if (!drawn) {
+        ASS_Image *image = ass_render_frame(ass->renderer, ass->track, time_ms, &detect_change);
+        overlay_ass_image(ass, picref, image);
+    }
 
     if (detect_change)
         av_log(ctx, AV_LOG_DEBUG, "Change happened at time ms:%f\n", time_ms);
-
-    overlay_ass_image(ass, picref, image);
 
     return ff_filter_frame(outlink, picref);
 }

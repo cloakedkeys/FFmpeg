@@ -94,7 +94,7 @@ typedef struct AssContext {
     enum AVColorPrimaries primaries;
     enum AVColorTransferCharacteristic trc;
     ColorMap script_map;     ///< for the script, except for dialogue in scripts for HDR
-    ColorMap sdr_map;        ///< for everything else, which always is sRGB
+    ColorMap sdr_map;        ///< for the rest and colors of fonts, which always are sRGB
 #endif
 } AssContext;
 
@@ -449,7 +449,7 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     AssContext *ass = ctx->priv;
     const AVFilterLink *inlink = ctx->inputs[0];
     enum AVColorPrimaries primaries = frame->color_primaries;
-    enum AVColorTransferCharacteristic trc = frame->color_trc;
+    enum AVColorTransferCharacteristic trc = frame->color_trc, dst_trc;
     const int hdr_script = is_hdr_script(ass->track);
     const int generic = is_generic_script(ass->track);
     double white = ass->track->ReferenceWhite;
@@ -486,24 +486,23 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     if (!compositing)
         return 0;
 
-    white = white ? av_clipd(white, 1, 10000) : 203;
-    ass->script_map.enabled = ass->sdr_map.enabled = 0;
+    white   = white ? av_clipd(white, 1, 10000) : 203;
+    /* SDR curves are treated as the same */
+    dst_trc = is_hdr(trc) ? trc : AVCOL_TRC_IEC61966_2_1;
+    set_color_map(&ass->sdr_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
+                  dst_trc, primaries, white);
     if (is_hdr(trc)) {
         set_color_map(&ass->script_map, get_script_trc(ass->track),
-                      get_script_primaries(ass->track), trc, primaries, white);
-        set_color_map(&ass->sdr_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
-                      trc, primaries, white);
+                      get_script_primaries(ass->track), dst_trc, primaries, white);
     } else if (hdr_script) {
-        /* After ass_track_color_to_sdr(). SDR curves are treated as the same, like for
-         * other scripts. */
-        set_color_map(&ass->script_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
-                      AVCOL_TRC_IEC61966_2_1, primaries, 1);
+        /* After ass_track_color_to_sdr() */
+        ass->script_map = ass->sdr_map;
     } else if (generic) {
         const int linear = ass->track->TransferFunction == ASS_TRANSFER_LINEAR;
         set_color_map(&ass->script_map, linear ? AVCOL_TRC_LINEAR : AVCOL_TRC_IEC61966_2_1,
-                      get_script_primaries(ass->track), AVCOL_TRC_IEC61966_2_1, primaries, 1);
-        set_color_map(&ass->sdr_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
-                      AVCOL_TRC_IEC61966_2_1, primaries, 1);
+                      get_script_primaries(ass->track), dst_trc, primaries, white);
+    } else {
+        ass->script_map.enabled = 0;
     }
     ass_compositor_set_color_func(ass->compositor, convert_color, ass);
     return 0;

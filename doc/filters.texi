@@ -24366,7 +24366,8 @@ subtitles are converted from SDR to HDR video, see @option{reference_white}.
 
 Scripts for SDR are only converted to the color primaries of SDR video if they have
 the header @code{Color Match: Generic}. Otherwise, their colors are supposed to match
-the video already. This also requires that this option is enabled.
+the video already. Colors of fonts, and of dialogue in scripts for HDR, always are sRGB
+and converted. This also requires that this option is enabled.
 
 Default value is @code{auto}, which enables it if libass supports it.
 

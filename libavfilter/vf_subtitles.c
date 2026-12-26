@@ -569,50 +569,83 @@ static void overlay_ass_image(AssContext *ass, AVFrame *picref,
 }
 
 #if HAVE_ASS_COMPOSITOR
-static void blend_region(const FFDrawContext *draw, AVFrame *frame, const ASS_Region *r)
+/* Get the number of transparent pixels at the start of all given rows, as a multiple
+ * of 8. Colors are premultiplied, so there is nothing but zeros. */
+static int count_transparent(const uint8_t *src, ptrdiff_t stride, int w, int h)
+{
+    int x;
+
+    for (x = 0; x + 8 <= w; x += 8) {
+        uint64_t any = 0;
+        for (int y = 0; y < h; y++)
+            for (int i = 0; i < 8; i++)
+                any |= AV_RN64(src + y * stride + 8 * (x + i));
+        if (any)
+            break;
+    }
+    return x;
+}
+
+/* Blend some rows of a region with one component of the video */
+static void blend_component(const FFDrawContext *draw, AVFrame *frame, const ASS_Region *r,
+                            int c, int y_start, int y_end)
 {
     const AVPixFmtDescriptor *desc = draw->desc;
-    const int has_alpha = !!(desc->flags & AV_PIX_FMT_FLAG_ALPHA);
-    const int nb_comp = desc->nb_components - (has_alpha && !(draw->flags & FF_DRAW_PROCESS_ALPHA));
+    const AVComponentDescriptor *comp = &desc->comp[c];
+    const int is_alpha = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) && c == desc->nb_components - 1;
+    const int src_comp = is_alpha ? 3 : c;
+    const int hsub = draw->hsub[comp->plane], vsub = draw->vsub[comp->plane];
+    const int shift = hsub + vsub;
+    const unsigned max = (1 << comp->depth) - 1;
+    const uint32_t round = 65535U << shift >> 1;
+    const int x_end = r->dst_x + r->w;
 
-    for (int c = 0; c < nb_comp; c++) {
-        const AVComponentDescriptor *comp = &desc->comp[c];
-        const int src_comp = has_alpha && c == desc->nb_components - 1 ? 3 : c;
-        const int hsub = draw->hsub[comp->plane], vsub = draw->vsub[comp->plane];
-        const int shift = hsub + vsub;
-        const unsigned max = (1 << comp->depth) - 1;
-        const uint64_t round = 65535ULL << shift >> 1;
-        const int x_end = r->dst_x + r->w, y_end = r->dst_y + r->h;
+    for (int y = y_start >> vsub; y << vsub < y_end; y++) {
+        uint8_t *dst = frame->data[comp->plane] + y * frame->linesize[comp->plane] + comp->offset;
+        const int y0 = FFMAX(y << vsub, y_start), y1 = FFMIN((y + 1) << vsub, y_end);
+        const uint8_t *rows = (const uint8_t *)r->bitmap + (ptrdiff_t)(y0 - r->dst_y) * r->stride;
 
-        for (int y = r->dst_y >> vsub; y << vsub < y_end; y++) {
-            uint8_t *dst = frame->data[comp->plane] + y * frame->linesize[comp->plane] + comp->offset;
-            const int y0 = FFMAX(y << vsub, r->dst_y), y1 = FFMIN((y + 1) << vsub, y_end);
+        for (int x = r->dst_x >> hsub; x << hsub < x_end; x++) {
+            const int x0 = FFMAX(x << hsub, r->dst_x), x1 = FFMIN((x + 1) << hsub, x_end);
+            uint8_t *out = dst + x * comp->step;
+            uint32_t val = 0, alpha = 0;
 
-            for (int x = r->dst_x >> hsub; x << hsub < x_end; x++) {
-                const int x0 = FFMAX(x << hsub, r->dst_x), x1 = FFMIN((x + 1) << hsub, x_end);
-                uint8_t *out = dst + x * comp->step;
-                uint32_t val = 0, alpha = 0;
-
-                for (int sy = y0; sy < y1; sy++) {
-                    const uint16_t *src = (const uint16_t *)((const uint8_t *)r->bitmap +
-                        (ptrdiff_t)(sy - r->dst_y) * r->stride) + 4 * (x0 - r->dst_x);
-                    for (int sx = x0; sx < x1; sx++, src += 4) {
-                        val   += src[src_comp];
-                        alpha += src[3];
-                    }
+            for (int i = 0; i < y1 - y0; i++) {
+                const uint16_t *src = (const uint16_t *)(rows + i * (ptrdiff_t)r->stride) +
+                                      4 * (x0 - r->dst_x);
+                for (int sx = x0; sx < x1; sx++, src += 4) {
+                    val   += src[src_comp];
+                    alpha += src[3];
                 }
-                if (!alpha)
-                    continue;
-
-                const uint32_t rest = (65535U << shift) - alpha;
-                if (comp->depth > 8)
-                    AV_WL16(out, ((uint64_t)(AV_RL16(out) >> comp->shift) * rest +
-                                  (uint64_t)val * max + round) / (65535U << shift) << comp->shift);
-                else
-                    *out = ((uint64_t)*out * rest + (uint64_t)val * max + round) / (65535U << shift);
             }
+            if (!alpha) {
+                x += count_transparent(rows + 8 * (x1 - r->dst_x), r->stride,
+                                       x_end - x1, y1 - y0) >> hsub;
+                continue;
+            }
+
+            /* Dividing by a constant is much faster */
+            const uint32_t rest = (65535U << shift) - alpha;
+            if (comp->depth > 8)
+                AV_WL16(out, (uint32_t)(((uint64_t)(AV_RL16(out) >> comp->shift) * rest +
+                                         (uint64_t)val * max + round) >> shift) / 65535 << comp->shift);
+            else
+                *out = ((*out * rest + val * max + round) >> shift) / 65535;
         }
     }
+}
+
+static void blend_region(const FFDrawContext *draw, AVFrame *frame, const ASS_Region *r)
+{
+    const int has_alpha = !!(draw->desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+    const int nb_comp = draw->desc->nb_components - (has_alpha && !(draw->flags & FF_DRAW_PROCESS_ALPHA));
+    const int y_end = r->dst_y + r->h;
+
+    /* Large regions don't fit into the cache, so don't read all of it for each component.
+     * This is a multiple of the height of all chroma samples. */
+    for (int y = r->dst_y & ~15; y < y_end; y += 16)
+        for (int c = 0; c < nb_comp; c++)
+            blend_component(draw, frame, r, c, FFMAX(y, r->dst_y), FFMIN(y + 16, y_end));
 }
 
 static int draw_compositor(AVFilterContext *ctx, AVFrame *picref, double time_ms)

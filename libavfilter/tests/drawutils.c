@@ -79,7 +79,8 @@ int main(void)
         for (i = 0; i < FF_ARRAY_ELEMS(formats); i++) {
             int comp[4];
 
-            ff_draw_init2(&draw, formats[i], AVCOL_SPC_BT709, colors[n].range, AVALPHA_MODE_UNSPECIFIED, 0);
+            if (ff_draw_init2(&draw, formats[i], AVCOL_SPC_BT709, colors[n].range, AVALPHA_MODE_UNSPECIFIED, 0) < 0)
+                return 1;
             ff_draw_color(&draw, &color, colors[n].rgba);
             for (int j = 0; j < 4; j++)
                 comp[j] = i ? color.comp[j].u16[0] : color.comp[j].u8[0];
@@ -100,7 +101,8 @@ int main(void)
         const uint8_t opacity = opacities[n % 4];
 
         desc = av_pix_fmt_desc_get(format);
-        ff_draw_init2(&draw, format, AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, AVALPHA_MODE_UNSPECIFIED, 0);
+        if (ff_draw_init2(&draw, format, AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, AVALPHA_MODE_UNSPECIFIED, 0) < 0)
+            return 1;
         printf("white over red with opacity %d in %s:", opacity, desc->name);
         for (int pass = 0; pass < 3; pass++) {
             /* The opacity is the one of the color for the first two, and the one of the mask for the last */

@@ -217,7 +217,12 @@ void ff_draw_color(FFDrawContext *draw, FFDrawColor *color, const uint8_t rgba[4
         yuvad[1] = yuvad[3];
 
     for (unsigned i = 0; i < desc->nb_components; i++) {
-        unsigned val = yuvad[i] * ((1 << (draw->desc->comp[i].depth + draw->desc->comp[i].shift)) - 1) + 0.5;
+        const int bits     = desc->comp[i].depth + desc->comp[i].shift;
+        const int is_alpha = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) && i == desc->nb_components - 1;
+        // Limited range is defined as 8-bit values multiplied by a power of two
+        const int max      = draw->range == AVCOL_RANGE_MPEG && !is_alpha ? 255 << (bits - 8)
+                                                                          : (1 << bits) - 1;
+        unsigned val = yuvad[i] * max + 0.5;
         if (desc->comp[i].depth > 8)
             color->comp[desc->comp[i].plane].u16[desc->comp[i].offset / 2] = val;
         else

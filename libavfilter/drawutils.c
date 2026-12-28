@@ -202,28 +202,26 @@ void ff_draw_color(FFDrawContext *draw, FFDrawColor *color, const uint8_t rgba[4
 
     yuvad[3] = rgbad[3];
 
-    for (int i = 0; i < 3; i++) {
-        int chroma = (!(draw->desc->flags & AV_PIX_FMT_FLAG_RGB) && i > 0);
-        if (draw->range == AVCOL_RANGE_MPEG) {
-            yuvad[i] *= (chroma ? 224. : 219.) / 255.;
-            yuvad[i] += (chroma ? 128. :  16.) / 255.;
-        } else if (chroma) {
-            yuvad[i] += 0.5;
-        }
-    }
-
     // Ensure we place the alpha appropriately for gray formats
     if (desc->nb_components <= 2)
         yuvad[1] = yuvad[3];
 
     for (unsigned i = 0; i < desc->nb_components; i++) {
-        const int bits     = desc->comp[i].depth + desc->comp[i].shift;
-        const int is_alpha = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) && i == desc->nb_components - 1;
-        // Limited range is defined as 8-bit values multiplied by a power of two
-        const int max      = draw->range == AVCOL_RANGE_MPEG && !is_alpha ? 255 << (bits - 8)
-                                                                          : (1 << bits) - 1;
-        unsigned val = yuvad[i] * max + 0.5;
-        if (desc->comp[i].depth > 8)
+        const int depth  = desc->comp[i].depth;
+        const int alpha  = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) && i == desc->nb_components - 1;
+        const int chroma = !(desc->flags & AV_PIX_FMT_FLAG_RGB) && !alpha && i > 0;
+        double scaled;
+        unsigned val;
+
+        // See ITU-T H.273. Limited range is defined with 8 bits, and multiplied
+        // by a power of two. With full range, the center of chroma isn't half of
+        // the largest value.
+        if (draw->range == AVCOL_RANGE_MPEG && !alpha)
+            scaled = (yuvad[i] * (chroma ? 224. : 219.) + (chroma ? 128. : 16.)) * (1 << (depth - 8));
+        else
+            scaled = yuvad[i] * ((1 << depth) - 1) + (chroma ? 1 << (depth - 1) : 0);
+        val = av_clip_uintp2(lrint(scaled), depth) << desc->comp[i].shift;
+        if (depth > 8)
             color->comp[desc->comp[i].plane].u16[desc->comp[i].offset / 2] = val;
         else
             color->comp[desc->comp[i].plane].u8[desc->comp[i].offset] = val;

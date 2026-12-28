@@ -354,27 +354,29 @@ static void blend_line(uint8_t *dst, unsigned src, unsigned alpha,
     }
 }
 
+/* Formats like P010 have unused low bits, which have to stay 0. lsb is their number. */
 static void blend_line16(uint8_t *dst, unsigned src, unsigned alpha,
-                         int dx, int w, unsigned hsub, int left, int right)
+                         int dx, int w, unsigned hsub, int left, int right, int lsb)
 {
-    unsigned asrc = alpha * src;
-    unsigned tau = 0x10001 - alpha;
+    unsigned asrc, tau = 0x10001 - alpha;
 
+    src >>= lsb;
+    asrc = alpha * src;
     if (left) {
         unsigned suba = (left * alpha) >> hsub;
-        uint16_t value = AV_RL16(dst);
-        AV_WL16(dst, (value * (0x10001 - suba) + src * suba) >> 16);
+        unsigned value = AV_RL16(dst) >> lsb;
+        AV_WL16(dst, (value * (0x10001 - suba) + src * suba) >> 16 << lsb);
         dst += dx;
     }
     for (int x = 0; x < w; x++) {
-        uint16_t value = AV_RL16(dst);
-        AV_WL16(dst, (value * tau + asrc) >> 16);
+        unsigned value = AV_RL16(dst) >> lsb;
+        AV_WL16(dst, (value * tau + asrc) >> 16 << lsb);
         dst += dx;
     }
     if (right) {
         unsigned suba = (right * alpha) >> hsub;
-        uint16_t value = AV_RL16(dst);
-        AV_WL16(dst, (value * (0x10001 - suba) + src * suba) >> 16);
+        unsigned value = AV_RL16(dst) >> lsb;
+        AV_WL16(dst, (value * (0x10001 - suba) + src * suba) >> 16 << lsb);
     }
 }
 
@@ -389,7 +391,7 @@ static FFDrawColor blended_color(FFDrawContext *draw, const FFDrawColor *color)
         if (alpha->depth <= 8)
             over.comp[alpha->plane].u8[alpha->offset] = 0xFF;
         else
-            over.comp[alpha->plane].u16[alpha->offset / 2] = (1 << alpha->depth) - 1;
+            over.comp[alpha->plane].u16[alpha->offset / 2] = ((1 << alpha->depth) - 1) << alpha->shift;
     }
     return over;
 }
@@ -433,6 +435,7 @@ void ff_blend_rectangle(FFDrawContext *draw, FFDrawColor *color,
             const int depth = draw->desc->comp[comp].depth;
             const int offset = draw->desc->comp[comp].offset;
             const int index = offset / ((depth + 7) / 8);
+            const int lsb = draw->desc->comp[comp].shift;
 
             if (draw->desc->comp[comp].plane != plane)
                 continue;
@@ -445,7 +448,7 @@ void ff_blend_rectangle(FFDrawContext *draw, FFDrawColor *color,
                 } else {
                     blend_line16(p, over.comp[plane].u16[index], alpha >> 1,
                                  draw->pixelstep[plane], w_sub,
-                                 draw->hsub[plane], left, right);
+                                 draw->hsub[plane], left, right, lsb);
                 }
                 p += dst_linesize[plane];
             }
@@ -460,7 +463,7 @@ void ff_blend_rectangle(FFDrawContext *draw, FFDrawColor *color,
                 for (int y = 0; y < h_sub; y++) {
                     blend_line16(p, over.comp[plane].u16[index], alpha,
                                  draw->pixelstep[plane], w_sub,
-                                 draw->hsub[plane], left, right);
+                                 draw->hsub[plane], left, right, lsb);
                     p += dst_linesize[plane];
                 }
             }
@@ -472,7 +475,7 @@ void ff_blend_rectangle(FFDrawContext *draw, FFDrawColor *color,
                 } else {
                     blend_line16(p, over.comp[plane].u16[index], alpha >> 1,
                                  draw->pixelstep[plane], w_sub,
-                                 draw->hsub[plane], left, right);
+                                 draw->hsub[plane], left, right, lsb);
                 }
             }
         }
@@ -481,14 +484,16 @@ void ff_blend_rectangle(FFDrawContext *draw, FFDrawColor *color,
 
 static void blend_pixel16(uint8_t *dst, unsigned src, unsigned alpha,
                           const uint8_t *mask, int mask_linesize, int l2depth,
-                          unsigned w, unsigned h, unsigned shift, unsigned xm0)
+                          unsigned w, unsigned h, unsigned shift, unsigned xm0, int lsb)
 {
+    const unsigned max = 255 * 255;
     unsigned t = 0;
     unsigned xmshf = 3 - l2depth;
     unsigned xmmod = 7 >> l2depth;
     unsigned mbits = (1 << (1 << l2depth)) - 1;
     unsigned mmult = 255 / mbits;
-    uint16_t value = AV_RL16(dst);
+    unsigned value = AV_RL16(dst) >> lsb;
+    uint64_t sum;
 
     for (unsigned y = 0; y < h; y++) {
         unsigned xm = xm0;
@@ -499,8 +504,12 @@ static void blend_pixel16(uint8_t *dst, unsigned src, unsigned alpha,
         }
         mask += mask_linesize;
     }
-    alpha = (t >> shift) * alpha;
-    AV_WL16(dst, ((0x10001 - alpha) * value + alpha * src) >> 16);
+    if (!t)
+        return;
+    /* Both alpha and each value of the mask are in the [ 0 ; 255 ] range */
+    alpha *= t;
+    sum = (uint64_t)((max << shift) - alpha) * value + (uint64_t)alpha * (src >> lsb);
+    AV_WL16(dst, (uint32_t)((sum + (max << shift >> 1)) >> shift) / max << lsb);
 }
 
 static void blend_pixel(uint8_t *dst, unsigned src, unsigned alpha,
@@ -530,24 +539,24 @@ static void blend_line_hv16(uint8_t *dst, int dst_delta,
                             unsigned src, unsigned alpha,
                             const uint8_t *mask, int mask_linesize, int l2depth, int w,
                             unsigned hsub, unsigned vsub,
-                            int xm, int left, int right, int hband)
+                            int xm, int left, int right, int hband, int lsb)
 {
 
     if (left) {
         blend_pixel16(dst, src, alpha, mask, mask_linesize, l2depth,
-                      left, hband, hsub + vsub, xm);
+                      left, hband, hsub + vsub, xm, lsb);
         dst += dst_delta;
         xm += left;
     }
     for (int x = 0; x < w; x++) {
         blend_pixel16(dst, src, alpha, mask, mask_linesize, l2depth,
-                      1 << hsub, hband, hsub + vsub, xm);
+                      1 << hsub, hband, hsub + vsub, xm, lsb);
         dst += dst_delta;
         xm += 1 << hsub;
     }
     if (right)
         blend_pixel16(dst, src, alpha, mask, mask_linesize, l2depth,
-                      right, hband, hsub + vsub, xm);
+                      right, hband, hsub + vsub, xm, lsb);
 }
 
 static void blend_line_hv(uint8_t *dst, int dst_delta,
@@ -598,7 +607,7 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
            alpha * mask is in the [ 0 ; 0x1010101 - 4 ] range */
         alpha = (0x10307 * color->rgba[3] + 0x3) >> 8;
     } else {
-        alpha = (0x101 * color->rgba[3] + 0x2) >> 8;
+        alpha = color->rgba[3];
     }
     nb_planes = draw->nb_planes - !!(draw->desc->flags & AV_PIX_FMT_FLAG_ALPHA && !(draw->flags & FF_DRAW_PROCESS_ALPHA));
     nb_planes += !nb_planes;
@@ -614,6 +623,7 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
             const int depth = draw->desc->comp[comp].depth;
             const int offset = draw->desc->comp[comp].offset;
             const int index = offset / ((depth + 7) / 8);
+            const int lsb = draw->desc->comp[comp].shift;
 
             if (draw->desc->comp[comp].plane != plane)
                 continue;
@@ -631,7 +641,7 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
                                     over.comp[plane].u16[index], alpha,
                                     m, mask_linesize, l2depth, w_sub,
                                     draw->hsub[plane], draw->vsub[plane],
-                                    xm0, left, right, top);
+                                    xm0, left, right, top, lsb);
                 }
                 p += dst_linesize[plane];
                 m += top * mask_linesize;
@@ -652,7 +662,7 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
                                     over.comp[plane].u16[index], alpha,
                                     m, mask_linesize, l2depth, w_sub,
                                     draw->hsub[plane], draw->vsub[plane],
-                                    xm0, left, right, 1 << draw->vsub[plane]);
+                                    xm0, left, right, 1 << draw->vsub[plane], lsb);
                     p += dst_linesize[plane];
                     m += mask_linesize << draw->vsub[plane];
                 }
@@ -669,7 +679,7 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
                                     over.comp[plane].u16[index], alpha,
                                     m, mask_linesize, l2depth, w_sub,
                                     draw->hsub[plane], draw->vsub[plane],
-                                    xm0, left, right, bottom);
+                                    xm0, left, right, bottom, lsb);
                 }
             }
         }

@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 
+#include "libavutil/intreadwrite.h"
 #include "libavutil/pixdesc.h"
 #include "libavfilter/drawutils.h"
 
@@ -86,6 +87,44 @@ int main(void)
             printf("%s in %s: %d %d %d %d\n", colors[n].name, av_get_pix_fmt_name(formats[i]),
                    comp[0], comp[1], comp[2], comp[3]);
         }
+    }
+
+    /* Raw values, as the unused low bits of P410 have to stay 0. With 4:2:0, a single pixel
+     * covers a quarter of the chroma sample. */
+    static const enum AVPixelFormat blend_formats[] = {
+        AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_P410LE, AV_PIX_FMT_YUV444P16LE,
+        AV_PIX_FMT_YUV420P16LE,
+    };
+    for (int n = 0; n < 4 * FF_ARRAY_ELEMS(blend_formats); n++) {
+        static const uint8_t opacities[] = { 1, 128, 254, 255 };
+        const enum AVPixelFormat format = blend_formats[n / 4];
+        const uint8_t opacity = opacities[n % 4];
+
+        desc = av_pix_fmt_desc_get(format);
+        if (ff_draw_init2(&draw, format, AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, AVALPHA_MODE_UNSPECIFIED, 0) < 0)
+            return 1;
+        printf("white over red with opacity %d in %s:", opacity, desc->name);
+        for (int pass = 0; pass < 3; pass++) {
+            /* The opacity is the one of the color for the first two, and the one of the mask for the last */
+            const uint8_t mask = pass == 2 ? opacity : 255;
+            uint8_t pixel[4][8] = { { 0 } };
+            uint8_t *dst[4] = { pixel[0], pixel[1], pixel[2], pixel[3] };
+            int linesize[4] = { 8, 8, 8, 8 };
+
+            ff_draw_color(&draw, &color, (uint8_t[]) { 255, 0, 0, 255 });
+            ff_fill_rectangle(&draw, &color, dst, linesize, 0, 0, 1, 1);
+            ff_draw_color(&draw, &color, (uint8_t[]) { 255, 255, 255, pass == 2 ? 255 : opacity });
+            if (pass)
+                ff_blend_mask(&draw, &color, dst, linesize, 1, 1, &mask, 1, 1, 1, 3, 0, 0, 0);
+            else
+                ff_blend_rectangle(&draw, &color, dst, linesize, 1, 1, 0, 0, 1, 1);
+            printf(" %s", pass ? pass == 2 ? "mask" : "color" : "rectangle");
+            for (i = 0; i < 3; i++) {
+                const uint8_t *value = dst[desc->comp[i].plane] + desc->comp[i].offset;
+                printf(" %d", desc->comp[i].depth > 8 ? AV_RL16(value) : *value);
+            }
+        }
+        printf("\n");
     }
     return 0;
 }

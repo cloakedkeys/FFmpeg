@@ -59,14 +59,6 @@ enum Colorspace {
     CS_NB,
 };
 
-enum WhitepointAdaptation {
-    WP_ADAPT_BRADFORD,
-    WP_ADAPT_VON_KRIES,
-    NB_WP_ADAPT_NON_IDENTITY,
-    WP_ADAPT_IDENTITY = NB_WP_ADAPT_NON_IDENTITY,
-    NB_WP_ADAPT,
-};
-
 enum ClipGamutMode {
   CLIP_GAMUT_NONE,
   CLIP_GAMUT_RGB,
@@ -245,48 +237,6 @@ static int fill_gamma_table(ColorSpaceContext *s)
     }
 
     return 0;
-}
-
-/*
- * See http://www.brucelindbloom.com/index.html?Eqn_ChromAdapt.html
- * This function uses the Bradford mechanism.
- */
-static void fill_whitepoint_conv_table(double out[3][3], enum WhitepointAdaptation wp_adapt,
-                                       const AVWhitepointCoefficients *wp_src,
-                                       const AVWhitepointCoefficients *wp_dst)
-{
-    static const double ma_tbl[NB_WP_ADAPT_NON_IDENTITY][3][3] = {
-        [WP_ADAPT_BRADFORD] = {
-            {  0.8951,  0.2664, -0.1614 },
-            { -0.7502,  1.7135,  0.0367 },
-            {  0.0389, -0.0685,  1.0296 },
-        }, [WP_ADAPT_VON_KRIES] = {
-            {  0.40024,  0.70760, -0.08081 },
-            { -0.22630,  1.16532,  0.04570 },
-            {  0.00000,  0.00000,  0.91822 },
-        },
-    };
-    const double (*ma)[3] = ma_tbl[wp_adapt];
-    double xw_src = av_q2d(wp_src->x), yw_src = av_q2d(wp_src->y);
-    double xw_dst = av_q2d(wp_dst->x), yw_dst = av_q2d(wp_dst->y);
-    double zw_src = 1.0 - xw_src - yw_src;
-    double zw_dst = 1.0 - xw_dst - yw_dst;
-    double mai[3][3], fac[3][3], tmp[3][3];
-    double rs, gs, bs, rd, gd, bd;
-
-    ff_matrix_invert_3x3(ma, mai);
-    rs = ma[0][0] * xw_src + ma[0][1] * yw_src + ma[0][2] * zw_src;
-    gs = ma[1][0] * xw_src + ma[1][1] * yw_src + ma[1][2] * zw_src;
-    bs = ma[2][0] * xw_src + ma[2][1] * yw_src + ma[2][2] * zw_src;
-    rd = ma[0][0] * xw_dst + ma[0][1] * yw_dst + ma[0][2] * zw_dst;
-    gd = ma[1][0] * xw_dst + ma[1][1] * yw_dst + ma[1][2] * zw_dst;
-    bd = ma[2][0] * xw_dst + ma[2][1] * yw_dst + ma[2][2] * zw_dst;
-    fac[0][0] = rd / rs;
-    fac[1][1] = gd / gs;
-    fac[2][2] = bd / bs;
-    fac[0][1] = fac[0][2] = fac[1][0] = fac[1][2] = fac[2][0] = fac[2][1] = 0.0;
-    ff_matrix_mul_3x3(tmp, ma, fac);
-    ff_matrix_mul_3x3(out, tmp, mai);
 }
 
 static void apply_lut(int16_t *buf[3], ptrdiff_t stride,
@@ -497,8 +447,8 @@ static int create_filtergraph(AVFilterContext *ctx,
                 s->wp_adapt != WP_ADAPT_IDENTITY) {
                 double wpconv[3][3], tmp[3][3];
 
-                fill_whitepoint_conv_table(wpconv, s->wp_adapt, &s->in_primaries->wp,
-                                           &s->out_primaries->wp);
+                ff_fill_whitepoint_conv_table(wpconv, s->wp_adapt, &s->in_primaries->wp,
+                                              &s->out_primaries->wp);
                 ff_matrix_mul_3x3(tmp, rgb2xyz, wpconv);
                 ff_matrix_mul_3x3(rgb2rgb, tmp, xyz2rgb);
             } else {

@@ -26,6 +26,14 @@
 
 #define REFERENCE_WHITE 100.0f
 
+enum WhitepointAdaptation {
+    WP_ADAPT_BRADFORD,
+    WP_ADAPT_VON_KRIES,
+    NB_WP_ADAPT_NON_IDENTITY,
+    WP_ADAPT_IDENTITY = NB_WP_ADAPT_NON_IDENTITY,
+    NB_WP_ADAPT,
+};
+
 void ff_matrix_invert_3x3(const double in[3][3], double out[3][3]);
 void ff_matrix_mul_3x3(double dst[3][3],
                const double src1[3][3], const double src2[3][3]);
@@ -33,6 +41,9 @@ void ff_matrix_mul_3x3_vec(double dst[3], const double vec[3], const double mat[
 void ff_fill_rgb2xyz_table(const AVPrimaryCoefficients *coeffs,
                            const AVWhitepointCoefficients *wp,
                            double rgb2xyz[3][3]);
+void ff_fill_whitepoint_conv_table(double out[3][3], enum WhitepointAdaptation wp_adapt,
+                                   const AVWhitepointCoefficients *wp_src,
+                                   const AVWhitepointCoefficients *wp_dst);
 void ff_fill_rgb2yuv_table(const AVLumaCoefficients *coeffs,
                            double rgb2yuv[3][3]);
 double ff_determine_signal_peak(AVFrame *in);

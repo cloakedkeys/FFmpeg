@@ -96,6 +96,13 @@ int ff_draw_init(FFDrawContext *draw, enum AVPixelFormat format, unsigned flags)
 
 
 /**
+ * Return the ITU-T H.273 sample scale and offset for a component in [0, 1]
+ * normalized input units, mapped into the pixel format's unshifted sample range.
+ */
+void ff_draw_get_range(const FFDrawContext *draw, unsigned component,
+                       double *scale, double *offset);
+
+/**
  * Prepare a color. The rgba value passed is always 8-bit full-range in the RGB space
  * corresponding to the space set at initialization.
  */

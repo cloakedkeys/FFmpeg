@@ -176,6 +176,28 @@ int ff_draw_init(FFDrawContext *draw, enum AVPixelFormat format, unsigned flags)
     return ff_draw_init2(draw, format, AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED, AVALPHA_MODE_UNSPECIFIED, flags);
 }
 
+void ff_draw_get_range(const FFDrawContext *draw, unsigned component,
+                       double *scale, double *offset)
+{
+    const AVPixFmtDescriptor *desc = draw->desc;
+    const int depth  = desc->comp[component].depth;
+    const int alpha  = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) &&
+                       component == desc->nb_components - 1;
+    const int chroma = !(desc->flags & AV_PIX_FMT_FLAG_RGB) && !alpha && component > 0;
+
+    // See ITU-T H.273. Limited range is defined with 8 bits, and multiplied
+    // by a power of two. With full range, the center of chroma isn't half of
+    // the largest value.
+    if (draw->range == AVCOL_RANGE_MPEG && !alpha) {
+        const int shift = 1 << (depth - 8);
+        *scale  = (chroma ? 224. : 219.) * shift;
+        *offset = (chroma ? 128. :  16.) * shift;
+    } else {
+        *scale  = (1 << depth) - 1;
+        *offset = chroma ? 1 << (depth - 1) : 0;
+    }
+}
+
 void ff_draw_color(FFDrawContext *draw, FFDrawColor *color, const uint8_t rgba[4])
 {
     double yuvad[4];
@@ -207,19 +229,12 @@ void ff_draw_color(FFDrawContext *draw, FFDrawColor *color, const uint8_t rgba[4
         yuvad[1] = yuvad[3];
 
     for (unsigned i = 0; i < desc->nb_components; i++) {
-        const int depth  = desc->comp[i].depth;
-        const int alpha  = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) && i == desc->nb_components - 1;
-        const int chroma = !(desc->flags & AV_PIX_FMT_FLAG_RGB) && !alpha && i > 0;
-        double scaled;
+        const int depth = desc->comp[i].depth;
+        double scale, offset, scaled;
         unsigned val;
 
-        // See ITU-T H.273. Limited range is defined with 8 bits, and multiplied
-        // by a power of two. With full range, the center of chroma isn't half of
-        // the largest value.
-        if (draw->range == AVCOL_RANGE_MPEG && !alpha)
-            scaled = (yuvad[i] * (chroma ? 224. : 219.) + (chroma ? 128. : 16.)) * (1 << (depth - 8));
-        else
-            scaled = yuvad[i] * ((1 << depth) - 1) + (chroma ? 1 << (depth - 1) : 0);
+        ff_draw_get_range(draw, i, &scale, &offset);
+        scaled = yuvad[i] * scale + offset;
         val = av_clip_uintp2(lrint(scaled), depth) << desc->comp[i].shift;
         if (depth > 8)
             color->comp[desc->comp[i].plane].u16[desc->comp[i].offset / 2] = val;
@@ -391,7 +406,7 @@ static FFDrawColor blended_color(FFDrawContext *draw, const FFDrawColor *color)
         if (alpha->depth <= 8)
             over.comp[alpha->plane].u8[alpha->offset] = 0xFF;
         else
-            over.comp[alpha->plane].u16[alpha->offset / 2] = (1 << alpha->depth) - 1;
+            over.comp[alpha->plane].u16[alpha->offset / 2] = ((1 << alpha->depth) - 1) << alpha->shift;
     }
     return over;
 }

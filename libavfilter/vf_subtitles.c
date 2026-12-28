@@ -218,6 +218,9 @@ static av_cold int init(AVFilterContext *ctx)
 #endif
     }
 
+    if (ass->reference_white && (!HAVE_ASS_COMPOSITOR || !ass->use_compositor))
+        av_log(ctx, AV_LOG_WARNING, "reference_white has no effect without the compositor.\n");
+
     return 0;
 }
 
@@ -286,41 +289,24 @@ static enum AVColorPrimaries get_script_primaries(const ASS_Track *track)
     default:                        return is_hdr_script(track) ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
     }
 }
+#endif
 
-/* Whether colors were made for VSFilter, which used this matrix without knowing the
- * one of the video. None of the scripts with newer headers were, unless they say so. */
-static int has_matrix(const ASS_Track *track)
+static ASS_YCbCrMatrix get_effective_matrix(const ASS_Track *track)
 {
-    return track->YCbCrMatrix != YCBCR_NONE && track->YCbCrMatrix != YCBCR_UNKNOWN &&
-           (track->YCbCrMatrix != YCBCR_DEFAULT ||
-            (!is_hdr_script(track) && !is_generic_script(track)));
+    ASS_YCbCrMatrix matrix = track->YCbCrMatrix;
+
+    /* Treat unknown like missing, and missing on HDR or Generic scripts as None
+     * so legacy VSFilter BT.601 color mangling isn't applied. */
+    if (matrix == YCBCR_UNKNOWN)
+        matrix = YCBCR_DEFAULT;
+#if HAVE_ASS_COMPOSITOR
+    if (matrix == YCBCR_DEFAULT && (is_hdr_script(track) || is_generic_script(track)))
+        return YCBCR_NONE;
+#endif
+    return matrix;
 }
 
-/* Bradford adaptation, as white is supposed to stay white. This is for matrices from
- * ff_fill_rgb2xyz_table(), where white has x + y + z = 1 instead of Y = 1. */
-static void get_white_adaptation(double matrix[3][3], const AVWhitepointCoefficients *src,
-                                 const AVWhitepointCoefficients *dst)
-{
-    static const double bradford[3][3] = {
-        {  0.8951,  0.2664, -0.1614 },
-        { -0.7502,  1.7135,  0.0367 },
-        {  0.0389, -0.0685,  1.0296 },
-    };
-    const double sx = av_q2d(src->x), sy = av_q2d(src->y);
-    const double dx = av_q2d(dst->x), dy = av_q2d(dst->y);
-    const double src_xyz[3] = { sx, sy, 1 - sx - sy };
-    const double dst_xyz[3] = { dx, dy, 1 - dx - dy };
-    double src_cone[3], dst_cone[3], inverse[3][3], scaled[3][3];
-
-    ff_matrix_mul_3x3_vec(src_cone, src_xyz, bradford);
-    ff_matrix_mul_3x3_vec(dst_cone, dst_xyz, bradford);
-    for (int i = 0; i < 3; i++)
-        for (int j = 0; j < 3; j++)
-            scaled[i][j] = bradford[i][j] * dst_cone[i] / src_cone[i];
-    ff_matrix_invert_3x3(bradford, inverse);
-    ff_matrix_mul_3x3(matrix, scaled, inverse);
-}
-
+#if HAVE_ASS_COMPOSITOR
 static void set_color_map(ColorMap *map,
                           enum AVColorTransferCharacteristic src_trc,
                           enum AVColorPrimaries src_primaries,
@@ -337,7 +323,7 @@ static void set_color_map(ColorMap *map,
     ff_fill_rgb2xyz_table(&src->prim, &src->wp, rgb2xyz);
     if (av_cmp_q(src->wp.x, dst->wp.x) || av_cmp_q(src->wp.y, dst->wp.y)) {
         double adaptation[3][3], adapted[3][3];
-        get_white_adaptation(adaptation, &src->wp, &dst->wp);
+        ff_fill_whitepoint_conv_table(adaptation, WP_ADAPT_BRADFORD, &src->wp, &dst->wp);
         ff_matrix_mul_3x3(adapted, rgb2xyz, adaptation);
         memcpy(rgb2xyz, adapted, sizeof(rgb2xyz));
     }
@@ -370,14 +356,11 @@ static void map_color(const ColorMap *map, double rgb[3])
 /* Scale and offset of limited range, or of chroma, for values from 0 to 1 */
 static void get_range(const FFDrawContext *draw, int component, double *scale, double *offset)
 {
-    const int is_rgb = !!(draw->desc->flags & AV_PIX_FMT_FLAG_RGB);
-    const int chroma = !is_rgb && component > 0;
-    const int depth  = draw->desc->comp[0].depth;
-    /* One step of the 8-bit values limited range is defined with */
-    const double step = (double)(1 << (depth - 8)) / ((1 << depth) - 1);
+    const double max = (1 << draw->desc->comp[component].depth) - 1;
 
-    *scale  = draw->range != AVCOL_RANGE_MPEG ? 1 : (chroma ? 224 : 219) * step;
-    *offset = chroma ? 128 * step : draw->range == AVCOL_RANGE_MPEG ? 16 * step : 0;
+    ff_draw_get_range(draw, component, scale, offset);
+    *scale  /= max;
+    *offset /= max;
 }
 
 /* Convert to the format of the video */
@@ -434,7 +417,8 @@ static void convert_color(float rgb[3], ASS_ColorSource source,
 
     if (is_script && !hdr_script && !hdr_video && !is_generic_script(ass->track))
         draw = &ass->draw;
-    else if (is_script && hdr_video && has_matrix(ass->track))
+    else if (is_script && hdr_script && hdr_video && !is_generic_script(ass->track) &&
+             get_effective_matrix(ass->track) != YCBCR_NONE)
         apply_matrix(ass, color);
     map_color(is_script ? &ass->script_map : &ass->sdr_map, color);
     encode_color(draw, color);
@@ -448,8 +432,10 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
 {
     AssContext *ass = ctx->priv;
     const AVFilterLink *inlink = ctx->inputs[0];
+    const int is_rgb = !!(av_pix_fmt_desc_get(inlink->format)->flags & AV_PIX_FMT_FLAG_RGB);
     enum AVColorPrimaries primaries = frame->color_primaries;
     enum AVColorTransferCharacteristic trc = frame->color_trc, dst_trc;
+    enum AVColorSpace csp = inlink->colorspace;
     const int hdr_script = is_hdr_script(ass->track);
     const int generic = is_generic_script(ass->track);
     double white = ass->track->ReferenceWhite;
@@ -462,7 +448,9 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
     if (ass->colors_configured && trc == ass->trc && primaries == ass->primaries)
         return 0;
 
-    ret = ff_draw_init2(&ass->video_draw, inlink->format, inlink->colorspace,
+    if (csp == AVCOL_SPC_UNSPECIFIED && is_hdr(trc) && !is_rgb)
+        csp = AVCOL_SPC_BT2020_NCL;
+    ret = ff_draw_init2(&ass->video_draw, inlink->format, csp,
                         inlink->color_range, inlink->alpha_mode, 0);
     if (ret < 0) {
         /* For other scripts, only colors of fonts are missing */
@@ -472,7 +460,8 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
         if (ass->use_compositor > 0)
             return ret;
         compositing = 0;
-    } else if (!(ass->video_draw.desc->flags & AV_PIX_FMT_FLAG_RGB)) {
+    } else if (!is_rgb && hdr_script && is_hdr(trc) && !generic &&
+               get_effective_matrix(ass->track) != YCBCR_NONE) {
         ff_matrix_invert_3x3(ass->video_draw.rgb2yuv, ass->yuv2rgb);
     }
     if (compositing && !ass->compositor && (ret = create_compositor(ass)) < 0)
@@ -487,8 +476,8 @@ static int update_colors(AVFilterContext *ctx, const AVFrame *frame)
         return 0;
 
     white   = white ? av_clipd(white, 1, 10000) : 203;
-    /* SDR curves are treated as the same */
-    dst_trc = is_hdr(trc) ? trc : AVCOL_TRC_IEC61966_2_1;
+    /* SDR curves are treated as the same, except for Linear */
+    dst_trc = (is_hdr(trc) || trc == AVCOL_TRC_LINEAR) ? trc : AVCOL_TRC_IEC61966_2_1;
     set_color_map(&ass->sdr_map, AVCOL_TRC_IEC61966_2_1, AVCOL_PRI_BT709,
                   dst_trc, primaries, white);
     if (is_hdr(trc)) {
@@ -513,11 +502,14 @@ static int config_input(AVFilterLink *inlink)
 {
     AVFilterContext *ctx = inlink->dst;
     AssContext *ass = ctx->priv;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(inlink->format);
+    const int is_rgb = desc && (desc->flags & AV_PIX_FMT_FLAG_RGB);
+    const ASS_YCbCrMatrix matrix = is_rgb ? YCBCR_NONE : get_effective_matrix(ass->track);
     int ret;
 
     ret = ff_draw_init2(&ass->draw, inlink->format,
-                        ass_get_color_space(ass->track->YCbCrMatrix, inlink->colorspace),
-                        ass_get_color_range(ass->track->YCbCrMatrix, inlink->color_range),
+                        ass_get_color_space(matrix, inlink->colorspace),
+                        ass_get_color_range(matrix, inlink->color_range),
                         inlink->alpha_mode, ass->alpha ? FF_DRAW_PROCESS_ALPHA : 0);
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR, "Failed to initialize FFDrawContext\n");

@@ -8641,8 +8641,8 @@ and libavformat to work. On the other hand, it is limited to ASS (Advanced
 Substation Alpha) subtitles files.
 
 This filter accepts @option{filename}/@option{f}, @option{original_size},
-@option{fontsdir}, @option{alpha}, @option{compositor}, and
-@option{color_glyphs} from the @ref{subtitles} filter, plus the following options:
+@option{fontsdir}, @option{alpha}, @option{compositor}, @option{color_glyphs},
+and @option{reference_white} from the @ref{subtitles} filter, plus the following options:
 
 @table @option
 @item script
